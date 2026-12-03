@@ -1,7 +1,7 @@
-From a6daffa57be8149918b3f93338dc8df734475924 Mon Sep 17 00:00:00 2001
+From b3401377d2d77d14570086d2bc6781359025e7e0 Mon Sep 17 00:00:00 2001
 From: Varun R Mallya <varunrmallya@gmail.com>
 Date: Wed, 22 Jul 2026 19:30:09 +0530
-Subject: [PATCH 2/6] riscv, stacktrace: Pass sp and fp to the
+Subject: [PATCH 2/4] riscv, stacktrace: Pass sp and fp to the
  walk_stackframe() callback
 
 Extend the walk_stackframe() consume callback so it receives the stack

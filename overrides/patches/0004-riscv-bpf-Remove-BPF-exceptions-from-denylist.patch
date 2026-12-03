@@ -1,7 +1,7 @@
-From afe3e577e343d3076492fd3c1a19aa561878cbab Mon Sep 17 00:00:00 2001
+From 48a5c024bafdde321f3ea3066a0e8b2e9e1b6b0d Mon Sep 17 00:00:00 2001
 From: Varun R Mallya <varunrmallya@gmail.com>
 Date: Wed, 22 Jul 2026 19:30:13 +0530
-Subject: [PATCH 6/6] riscv, bpf: Remove BPF exceptions from denylist
+Subject: [PATCH 4/4] riscv, bpf: Remove BPF exceptions from denylist
 
 This patch removes BPF exceptions from riscv64 denylist on
 BPF selftests since support for exceptions has been added now.

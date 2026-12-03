@@ -1,7 +1,7 @@
-From 2dc627e4a61106931d664120f8f0db2c1882e08e Mon Sep 17 00:00:00 2001
+From 6562928f52e5df6b5747861a006a99552b3a4c36 Mon Sep 17 00:00:00 2001
 From: Varun R Mallya <varunrmallya@gmail.com>
 Date: Wed, 22 Jul 2026 19:30:10 +0530
-Subject: [PATCH 3/6] riscv, stacktrace: Implement arch_bpf_stack_walk() for
+Subject: [PATCH 3/4] riscv, stacktrace: Implement arch_bpf_stack_walk() for
  BPF
 
 This will be used by bpf_throw() to unwind till the program marked as
