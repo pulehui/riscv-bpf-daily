@@ -1,0 +1,25 @@
+From 7a260090ceb58e299b167768dcb78601e2f9f407 Mon Sep 17 00:00:00 2001
+From: Pu Lehui <pulehui@huawei.com>
+Date: Thu, 3 Dec 2026 17:12:49 +0800
+Subject: [PATCH] only compile test_progs and test_verifier
+
+---
+ tools/testing/selftests/bpf/vmtest.sh | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/tools/testing/selftests/bpf/vmtest.sh b/tools/testing/selftests/bpf/vmtest.sh
+index c4663cad74f5..41fec2632a78 100755
+--- a/tools/testing/selftests/bpf/vmtest.sh
++++ b/tools/testing/selftests/bpf/vmtest.sh
+@@ -206,7 +206,7 @@ update_selftests()
+ 	local selftests_dir="${kernel_checkout}/tools/testing/selftests/bpf"
+ 
+ 	cd "${selftests_dir}"
+-	${make_command}
++	${make_command} test_progs test_verifier
+ 
+ 	# Mount the image and copy the selftests to the image.
+ 	mount_image
+-- 
+2.53.0
+
