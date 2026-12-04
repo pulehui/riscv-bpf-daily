@@ -1,0 +1,525 @@
+From 7a6950b2055872e78f66c2872cd7d3c5412773c3 Mon Sep 17 00:00:00 2001
+From: RISC-V BPF Developer <riscv-bpf-dev@example.com>
+Date: Thu, 3 Dec 2026 12:18:08 +0000
+Subject: [PATCH 2/8] riscv, bpf: Support BPF unwinding and cancellation in
+ RV64 JIT
+
+Implement extable-based BPF unwinding and cancellation in the RV64 BPF
+JIT, following the arm64 design:
+
+- Handle BPF_JCOND (unwind_goto and cancel_goto) by emitting sorted
+  extable entries at ret_addr - CANCEL_EXKEY (2) and ret_addr -
+  UNWIND_EXKEY (1) without generating branch instructions. For
+  'call; unwind_goto; cancel_goto', emit cancel_goto's entry first so
+  prog->aux->extable remains strictly sorted by instruction address.
+- Record ctx->call_ret_addr immediately after emit_call() and force
+  4-byte rv_jalr() for BPF_CALL | BPF_X so that neither UNWIND_EXKEY nor
+  CANCEL_EXKEY can collide with a 16-bit RVC instruction boundary.
+- Emit landing pads in build_landings() after the epilogue and before
+  the PLT for helper/kfunc calls (restoring r0 via 'mv t6, a0') and
+  tail-call-reachable bpf2bpf calls (storing RV_REG_TCC back to
+  ctx->tcc_offset) whose post-call instructions are skipped on unwind.
+- Handle BPF_UNWIND_EXIT and BPF_CANCEL_EXIT in emit_unwind_exit() by
+  calling mark_call(), saving/restoring r0 (t6) and r2 (a1), looking up
+  the target via notrace/NOKPROBE_SYMBOL bpf_unwind_target() /
+  bpf_cancel_target(), updating the saved RA slot at -8(fp), and
+  returning through the epilogue with a full 64-bit move into a0.
+- Enable unwinding on RV64 by returning true from
+  bpf_jit_supports_unwind().
+
+Signed-off-by: RISC-V BPF Developer <riscv-bpf-dev@example.com>
+---
+ arch/riscv/net/bpf_jit.h        |  10 +-
+ arch/riscv/net/bpf_jit_comp32.c |   3 +-
+ arch/riscv/net/bpf_jit_comp64.c | 277 +++++++++++++++++++++++++++++++-
+ arch/riscv/net/bpf_jit_core.c   |  19 ++-
+ 4 files changed, 298 insertions(+), 11 deletions(-)
+
+diff --git a/arch/riscv/net/bpf_jit.h b/arch/riscv/net/bpf_jit.h
+index 5a253d9c5e5d..58fb1e363ea7 100644
+--- a/arch/riscv/net/bpf_jit.h
++++ b/arch/riscv/net/bpf_jit.h
+@@ -73,6 +73,11 @@ static inline bool is_creg(u8 reg)
+ 			     BIT(RV_REG_A5));
+ }
+ 
++struct rv_landing {
++	int ex_idx;
++	int ret_addr;
++};
++
+ struct rv_jit_context {
+ 	const struct bpf_verifier_env *env;
+ 	struct bpf_prog *prog;
+@@ -82,6 +87,9 @@ struct rv_jit_context {
+ 	int *offset;		/* BPF to RV */
+ 	int nexentries;
+ 	int ex_insn_off;
++	int call_ret_addr;
++	struct rv_landing *landings;
++	int nlandings;
+ 	unsigned long flags;
+ 	int stack_size;
+ 	int tcc_offset;
+@@ -1330,7 +1338,7 @@ static inline void emit_cmpxchg(u8 rd, u8 rs, u8 r0, bool is64, struct rv_jit_co
+ #endif /* __riscv_xlen == 64 */
+ 
+ void bpf_jit_build_prologue(struct rv_jit_context *ctx, bool is_subprog);
+-void bpf_jit_build_epilogue(struct rv_jit_context *ctx);
++int bpf_jit_build_epilogue(struct rv_jit_context *ctx);
+ 
+ int bpf_jit_emit_insn(const struct bpf_insn *insn, struct rv_jit_context *ctx,
+ 		      bool extra_pass);
+diff --git a/arch/riscv/net/bpf_jit_comp32.c b/arch/riscv/net/bpf_jit_comp32.c
+index a32fb59b74e9..290bb0f36b71 100644
+--- a/arch/riscv/net/bpf_jit_comp32.c
++++ b/arch/riscv/net/bpf_jit_comp32.c
+@@ -1428,7 +1428,8 @@ void bpf_jit_build_prologue(struct rv_jit_context *ctx, bool is_subprog)
+ 	ctx->stack_size = stack_adjust;
+ }
+ 
+-void bpf_jit_build_epilogue(struct rv_jit_context *ctx)
++int bpf_jit_build_epilogue(struct rv_jit_context *ctx)
+ {
+ 	__build_epilogue(false, ctx);
++	return 0;
+ }
+diff --git a/arch/riscv/net/bpf_jit_comp64.c b/arch/riscv/net/bpf_jit_comp64.c
+index 6474c329d8df..8f312a997e5f 100644
+--- a/arch/riscv/net/bpf_jit_comp64.c
++++ b/arch/riscv/net/bpf_jit_comp64.c
+@@ -7,8 +7,10 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bpf.h>
++#include <linux/bpf_unwind.h>
+ #include <linux/extable.h>
+ #include <linux/filter.h>
++#include <linux/kprobes.h>
+ #include <linux/memory.h>
+ #include <linux/smp.h>
+ #include <asm/text-patching.h>
+@@ -231,7 +233,8 @@ static void emit_mul(u8 rd, u8 rs, bool is64, s16 off,
+ 		emit(rv_mul(rd, rd, rs), ctx);
+ }
+ 
+-static void __build_epilogue(bool is_tail_call, struct rv_jit_context *ctx)
++static void __build_epilogue(bool is_tail_call, bool unwind,
++			     struct rv_jit_context *ctx)
+ {
+ 	int stack_adjust = ctx->stack_size, store_offset = stack_adjust - 8;
+ 
+@@ -271,8 +274,12 @@ static void __build_epilogue(bool is_tail_call, struct rv_jit_context *ctx)
+ 
+ 	emit_addi(RV_REG_SP, RV_REG_SP, stack_adjust, ctx);
+ 	/* Set return value. */
+-	if (!is_tail_call)
+-		emit_addiw(RV_REG_A0, regmap[BPF_REG_0], 0, ctx);
++	if (!is_tail_call) {
++		if (unwind || bpf_is_subprog(ctx->prog))
++			emit_mv(RV_REG_A0, regmap[BPF_REG_0], ctx);
++		else
++			emit_addiw(RV_REG_A0, regmap[BPF_REG_0], 0, ctx);
++	}
+ 	emit_jalr(RV_REG_ZERO, is_tail_call ? RV_REG_T3 : RV_REG_RA,
+ 		  is_tail_call ? RV_TAILCALL_OFFSET : 0, ctx);
+ }
+@@ -409,7 +416,7 @@ static int emit_bpf_tail_call(int insn, struct rv_jit_context *ctx)
+ 	}
+ 
+ 	ctx->tc_epilog_off = ctx->ninsns;
+-	__build_epilogue(true, ctx);
++	__build_epilogue(true, false, ctx);
+ 	return 0;
+ }
+ 
+@@ -419,6 +426,9 @@ static void init_regs(u8 *rd, u8 *rs, const struct bpf_insn *insn,
+ 	u8 code = insn->code;
+ 
+ 	switch (code) {
++	case BPF_JMP | BPF_JCOND:
++	case BPF_JMP32 | BPF_JCOND:
++		return;
+ 	case BPF_JMP | BPF_JA:
+ 	case BPF_JMP | BPF_CALL:
+ 	case BPF_JMP | BPF_EXIT:
+@@ -799,6 +809,7 @@ static int sign_extend(u8 rd, u8 rs, u8 sz, bool sign, struct rv_jit_context *ct
+ #define REG_DONT_CLEAR_MARKER		0	/* RV_REG_ZERO unused in pt_regmap */
+ 
+ #define UNWIND_EXKEY	1
++#define CANCEL_EXKEY	2
+ 
+ bool ex_handler_bpf(const struct exception_table_entry *ex,
+ 		    struct pt_regs *regs)
+@@ -921,6 +932,194 @@ static int add_exception_handler(const struct bpf_insn *insn, int dst_reg,
+ 	return 0;
+ }
+ 
++/* Whether @insn, unwind_goto or cancel_goto, follows the call of a helper or a kfunc */
++static bool goto_after_helper(const struct bpf_insn *insn)
++{
++	const struct bpf_insn *call = insn - 1;
++
++	/* 'call; unwind_goto; cancel_goto' */
++	if (bpf_is_cancel_goto(insn) && bpf_is_unwind_goto(call))
++		call--;
++	return call->code == (BPF_JMP | BPF_CALL) && call->src_reg != BPF_PSEUDO_CALL;
++}
++
++/*
++ * Whether @insn follows a bpf2bpf call in a tail-call-reachable function, where
++ * the JIT emits 'sd tcc, tcc_offset(sp)' after the call instruction.
++ */
++static bool goto_after_tcc_subprog(const struct rv_jit_context *ctx,
++				   const struct bpf_insn *insn)
++{
++	const struct bpf_insn *call = insn - 1;
++
++	if (!ctx->prog->aux->tail_call_reachable)
++		return false;
++	if (bpf_is_cancel_goto(insn) && bpf_is_unwind_goto(call))
++		call--;
++	return call->code == (BPF_JMP | BPF_CALL) && call->src_reg == BPF_PSEUDO_CALL;
++}
++
++static bool goto_needs_landing(const struct rv_jit_context *ctx,
++			       const struct bpf_insn *insn)
++{
++	return goto_after_helper(insn) || goto_after_tcc_subprog(ctx, insn);
++}
++
++/*
++ * There is no branch for unwind_goto, only an extable entry
++ *   { .insn = ret_addr - 1, .fixup = target - ret_addr }
++ * where ret_addr is the return address of the call in front of it.
++ * cancel_goto uses ret_addr - 2. Call instructions that can unwind are
++ * guaranteed to be 4 bytes so neither key collides with an instruction start.
++ */
++static int add_unwind_exentry(struct rv_jit_context *ctx, int ret_addr,
++			      int target, int key)
++{
++	struct exception_table_entry *ex;
++	off_t ins_offset;
++
++	if (!ctx->insns || !ctx->ro_insns || !ctx->prog->aux->extable)
++		return 0;
++
++	if (WARN_ON_ONCE(ctx->nexentries >= ctx->prog->aux->num_exentries))
++		return -EINVAL;
++
++	ex = &ctx->prog->aux->extable[ctx->nexentries];
++	ins_offset = (long)&ctx->ro_insns[ret_addr] - key - (long)&ex->insn;
++	if (WARN_ON_ONCE(ins_offset >= 0 || ins_offset < INT_MIN))
++		return -ERANGE;
++
++	/* switch ex to rw buffer for writing */
++	ex = (void *)ctx->insns + ((void *)ex - (void *)ctx->ro_insns);
++	ex->insn = ins_offset;
++	ex->fixup = ninsns_rvoff(target - ret_addr);
++	ex->type = EX_TYPE_BPF;
++	ex->data = 0;
++
++	ctx->nexentries++;
++	return 0;
++}
++
++static int add_goto_exentry(struct rv_jit_context *ctx,
++			    const struct bpf_insn *insn, int ret_addr,
++			    struct rv_landing *landing)
++{
++	int i = insn - ctx->prog->insnsi;
++	int target = ctx->offset ? ctx->offset[i + 1 + bpf_jmp_offset(insn)] : 0;
++
++	if (goto_needs_landing(ctx, insn)) {
++		landing->ex_idx = ctx->nexentries;
++		landing->ret_addr = ret_addr;
++		target = ret_addr;
++	}
++	return add_unwind_exentry(ctx, ret_addr, target,
++				  bpf_is_cancel_goto(insn) ? CANCEL_EXKEY : UNWIND_EXKEY);
++}
++
++/*
++ * Emit landings after the epilogue and before the PLT. A helper or kfunc that
++ * leaves through its unwind label skips 'mv t6, a0' after the call, and a
++ * tail-call-reachable bpf2bpf call skips 'sd tcc, tcc_offset(sp)'. Each
++ * landing executes that skipped instruction and branches to the goto target.
++ */
++static int build_landings(struct rv_jit_context *ctx)
++{
++	const struct bpf_prog *prog = ctx->prog;
++	int i, k = 0;
++
++	for (i = 1; i < prog->len; i++) {
++		const struct bpf_insn *insn = &prog->insnsi[i];
++		int rvoff, ret;
++
++		if (!bpf_is_pad_goto(insn) || !goto_needs_landing(ctx, insn))
++			continue;
++
++		if (ctx->insns && ctx->ro_insns && prog->aux->extable) {
++			struct exception_table_entry *ex;
++			int ex_idx = ctx->landings[k].ex_idx;
++			int ret_addr = ctx->landings[k].ret_addr;
++
++			ex = &prog->aux->extable[ex_idx];
++			ex = (void *)ctx->insns + ((void *)ex - (void *)ctx->ro_insns);
++			ex->fixup = ninsns_rvoff(ctx->ninsns - ret_addr);
++		}
++		k++;
++
++		if (goto_after_helper(insn))
++			emit_mv(regmap[BPF_REG_0], RV_REG_A0, ctx);
++		else
++			emit_sd(RV_REG_SP, ctx->tcc_offset, RV_REG_TCC, ctx);
++
++		rvoff = ninsns_rvoff(ctx->offset[i + 1 + bpf_jmp_offset(insn)] - ctx->ninsns);
++		ret = emit_jump_and_link(RV_REG_ZERO, rvoff, true, ctx);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++static u64 unwind_target(u64 ret_addr, int key, unsigned long ip)
++{
++	const struct exception_table_entry *e;
++	bool lost;
++
++	e = search_bpf_extables(ret_addr - key);
++	if (e)
++		return ret_addr + e->fixup;
++
++	e = search_kernel_exception_table(ret_addr);
++	if (!e)
++		e = search_module_extables(ret_addr);
++	if (e && e->type == EX_TYPE_BPF)
++		return (unsigned long)&e->fixup + e->fixup +
++		       (key == CANCEL_EXKEY ? BPF_CB_CANCEL_OFF : BPF_CB_PAD_OFF);
++
++	scoped_guard(rcu)
++		lost = bpf_prog_ksym_find(ret_addr - 1);
++	if (!WARN_ON_ONCE(lost) && key == CANCEL_EXKEY)
++		bpf_prog_cancelled_to_kernel(ip);
++	return ret_addr;
++}
++
++u64 notrace bpf_unwind_target(u64 ret_addr)
++{
++	return unwind_target(ret_addr, UNWIND_EXKEY, _RET_IP_);
++}
++NOKPROBE_SYMBOL(bpf_unwind_target);
++
++u64 notrace bpf_cancel_target(u64 ret_addr)
++{
++	return unwind_target(ret_addr, CANCEL_EXKEY, _RET_IP_);
++}
++NOKPROBE_SYMBOL(bpf_cancel_target);
++
++/*
++ * unwind_exit, cancel_exit: look up the unwind/cancel target for the saved RA,
++ * overwrite the frame's RA slot, and return through the epilogue. r0 (t6) and
++ * r2 (a1) are preserved across the lookup call.
++ */
++static int emit_unwind_exit(struct rv_jit_context *ctx,
++			    u64 (*target)(u64 ra))
++{
++	int ret;
++
++	mark_call(ctx);
++	emit_addi(RV_REG_SP, RV_REG_SP, -16, ctx);
++	emit_sd(RV_REG_SP, 0, regmap[BPF_REG_0], ctx);
++	emit_sd(RV_REG_SP, 8, regmap[BPF_REG_2], ctx);
++	emit_ld(RV_REG_A0, -8, RV_REG_FP, ctx);
++	ret = emit_call((u64)target, true, ctx);
++	if (ret)
++		return ret;
++	emit_sd(RV_REG_FP, -8, RV_REG_A0, ctx);
++	emit_ld(regmap[BPF_REG_0], 0, RV_REG_SP, ctx);
++	emit_ld(regmap[BPF_REG_2], 8, RV_REG_SP, ctx);
++	emit_addi(RV_REG_SP, RV_REG_SP, 16, ctx);
++	__build_epilogue(false, true, ctx);
++	return 0;
++}
++
+ static int gen_poke_insn(void *target, void *ip, void *plt_slot, u32 *insn,
+ 			 u64 *plt_target, enum bpf_text_poke_type t)
+ {
+@@ -2056,6 +2255,7 @@ int bpf_jit_emit_insn(const struct bpf_insn *insn, struct rv_jit_context *ctx,
+ 		ret = emit_call(addr, fixed_addr, ctx);
+ 		if (ret)
+ 			return ret;
++		ctx->call_ret_addr = ctx->ninsns;
+ 
+ 		/* store updated TCC back to stack after bpf2bpf call */
+ 		if (aux->tail_call_reachable && insn->src_reg == BPF_PSEUDO_CALL)
+@@ -2074,7 +2274,9 @@ int bpf_jit_emit_insn(const struct bpf_insn *insn, struct rv_jit_context *ctx,
+ 	/* indirect call to a bpf subprog via the address in rd */
+ 	case BPF_JMP | BPF_CALL | BPF_X:
+ 		mark_call(ctx);
+-		emit_jalr(RV_REG_RA, rd, 0, ctx);
++		/* Emit 4-byte jalr so unwind/cancel extable keys stay inside the call */
++		emit(rv_jalr(RV_REG_RA, rd, 0), ctx);
++		ctx->call_ret_addr = ctx->ninsns;
+ 		break;
+ 
+ 	/* tail call */
+@@ -2083,8 +2285,58 @@ int bpf_jit_emit_insn(const struct bpf_insn *insn, struct rv_jit_context *ctx,
+ 			return -1;
+ 		break;
+ 
++	/* unwind_goto, cancel_goto. The verifier expanded may_goto. */
++	case BPF_JMP | BPF_JCOND:
++	case BPF_JMP32 | BPF_JCOND:
++	{
++		bool cancel_goto = bpf_is_cancel_goto(insn);
++		/* 'call; unwind_goto; cancel_goto', and this is the second one */
++		bool after_unwind = cancel_goto && bpf_is_unwind_goto(insn - 1);
++		struct rv_landing landing[2] = { { -1, 0 }, { -1, 0 } };
++		int ret_addr = ctx->call_ret_addr;
++		int j;
++
++		/*
++		 * The extable is sorted by address, and the entry of cancel_goto has
++		 * the lower one. So unwind_goto adds no entry when cancel_goto follows
++		 * it: the cancel_goto adds both entries, its own first.
++		 */
++		if (!cancel_goto && i + 1 < ctx->prog->len && bpf_is_cancel_goto(insn + 1))
++			break;
++		if (BPF_CLASS(insn[-1 - after_unwind].code) != BPF_JMP) {
++			if (cancel_goto) {
++				pr_err_once("cancel_goto at insn %d follows no call\n", i);
++				return -EFAULT;
++			}
++			/* After an access to arena. */
++			ret_addr = ctx->ninsns;
++		}
++		ret = add_goto_exentry(ctx, insn, ret_addr, &landing[after_unwind]);
++		if (!ret && after_unwind)
++			ret = add_goto_exentry(ctx, insn - 1, ret_addr, &landing[0]);
++		if (ret)
++			return ret;
++		/* build_landings() emits the landings in the order of the insns */
++		for (j = 0; j < 2; j++)
++			if (landing[j].ex_idx >= 0 && ctx->landings)
++				ctx->landings[ctx->nlandings++] = landing[j];
++		break;
++	}
++
+ 	/* function return */
+ 	case BPF_JMP | BPF_EXIT:
++		if (bpf_is_unwind_exit(insn) && bpf_prog_can_unwind(ctx->prog)) {
++			ret = emit_unwind_exit(ctx, bpf_unwind_target);
++			if (ret)
++				return ret;
++			break;
++		}
++		if (bpf_is_cancel_exit(insn) && bpf_prog_can_unwind(ctx->prog)) {
++			ret = emit_unwind_exit(ctx, bpf_cancel_target);
++			if (ret)
++				return ret;
++			break;
++		}
+ 		if (i == ctx->prog->len - 1)
+ 			break;
+ 
+@@ -2383,10 +2635,16 @@ void bpf_jit_build_prologue(struct rv_jit_context *ctx, bool is_subprog)
+ 		emit_imm(RV_REG_ARENA, ctx->arena_vm_start, ctx);
+ }
+ 
+-void bpf_jit_build_epilogue(struct rv_jit_context *ctx)
++int bpf_jit_build_epilogue(struct rv_jit_context *ctx)
+ {
+-	__build_epilogue(false, ctx);
++	int ret;
++
++	__build_epilogue(false, false, ctx);
++	ret = build_landings(ctx);
++	if (ret)
++		return ret;
+ 	emit_plt(ctx);
++	return 0;
+ }
+ 
+ bool bpf_jit_supports_kfunc_call(void)
+@@ -2483,3 +2741,8 @@ bool bpf_jit_supports_private_stack(void)
+ {
+ 	return true;
+ }
++
++bool bpf_jit_supports_unwind(void)
++{
++	return true;
++}
+diff --git a/arch/riscv/net/bpf_jit_core.c b/arch/riscv/net/bpf_jit_core.c
+index 3fae94ee47aa..40f8274b40f3 100644
+--- a/arch/riscv/net/bpf_jit_core.c
++++ b/arch/riscv/net/bpf_jit_core.c
+@@ -156,6 +156,12 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
+ 	if (!ctx->offset)
+ 		goto out_free_hdr;
+ 
++	if (prog->aux->num_exentries) {
++		ctx->landings = kvzalloc_objs(*ctx->landings, prog->aux->num_exentries);
++		if (!ctx->landings)
++			goto out_free_hdr;
++	}
++
+ 	if (build_body(ctx, extra_pass, NULL))
+ 		goto out_free_hdr;
+ 
+@@ -167,13 +173,17 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
+ 	for (i = 0; i < NR_JIT_ITERATIONS; i++) {
+ 		pass++;
+ 		ctx->ninsns = 0;
++		ctx->nexentries = 0;
++		ctx->nlandings = 0;
++		ctx->call_ret_addr = 0;
+ 
+ 		bpf_jit_build_prologue(ctx, bpf_is_subprog(prog));
+ 
+ 		if (build_body(ctx, extra_pass, ctx->offset))
+ 			goto out_free_hdr;
+ 
+-		bpf_jit_build_epilogue(ctx);
++		if (bpf_jit_build_epilogue(ctx))
++			goto out_free_hdr;
+ 
+ 		/* compare before variable PLT alignment padding */
+ 		if (ctx->offset[prog->len] == prev_ninsns) {
+@@ -227,11 +237,14 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
+ 	pass++;
+ 	ctx->ninsns = 0;
+ 	ctx->nexentries = 0;
++	ctx->nlandings = 0;
++	ctx->call_ret_addr = 0;
+ 
+ 	bpf_jit_build_prologue(ctx, bpf_is_subprog(prog));
+ 	if (build_body(ctx, extra_pass, NULL))
+ 		goto out_free_hdr;
+-	bpf_jit_build_epilogue(ctx);
++	if (bpf_jit_build_epilogue(ctx))
++		goto out_free_hdr;
+ 
+ 	if (bpf_jit_enable > 1)
+ 		bpf_jit_dump(prog->len, prog_size, pass, ctx->insns);
+@@ -275,6 +288,7 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
+ 	}
+ 	free_priv_stack(prog);
+ out_free_ctx:
++	kvfree(ctx->landings);
+ 	kvfree(ctx->offset);
+ 	kfree(jit_data);
+ 	prog->aux->jit_data = NULL;
+@@ -324,6 +338,7 @@ void bpf_jit_free(struct bpf_prog *prog)
+ 		 */
+ 		if (jit_data) {
+ 			bpf_jit_binary_pack_finalize(jit_data->ro_header, jit_data->header);
++			kvfree(jit_data->ctx.landings);
+ 			kvfree(jit_data->ctx.offset);
+ 			kfree(jit_data);
+ 		}
+-- 
+2.53.0
+

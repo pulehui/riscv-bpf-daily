@@ -1,0 +1,167 @@
+From 70de7170bb4df60611058ccc456fe1ddb038b4a3 Mon Sep 17 00:00:00 2001
+From: RISC-V BPF Developer <riscv-bpf-dev@example.com>
+Date: Thu, 3 Dec 2026 12:21:53 +0000
+Subject: [PATCH 3/8] bpf, riscv: Add callback unwind pads in bpf_unwind.h
+
+Implement BPF_HAS_CB_PADS, __bpf_call_cb(), and bpf_unwind_leave() for
+64-bit RISC-V when CONFIG_CC_HAS_ASM_GOTO_OUTPUT and
+CONFIG_FRAME_POINTER are enabled, matching the arm64 implementation.
+
+- Emit the out-of-line unwind/cancel stub in .subsection 1 under
+  '.option push; .option norvc; ... .option pop' so each entry point
+  consists of two uncompressed 4-byte instructions, fixing
+  BPF_CB_PAD_OFF at 0 and BPF_CB_CANCEL_OFF at 8 regardless of
+  CONFIG_RISCV_ISA_C.
+- When CONFIG_CFI is enabled, emit a RISC-V kCFI check matching clang
+  and decode_cfi_insn() (expected type in t1 as rs1 of an uncompressed
+  beq, target hash loaded from -4(t0) into t2, and ebreak registered in
+  .kcfi_traps).
+- In bpf_unwind_leave(), locate the current frame's saved ra slot at
+  ((unsigned long *)__builtin_frame_address(0))[-1], rewrite it with
+  WRITE_ONCE(), and update the shadow call stack copy at -8(gp) when
+  CONFIG_SHADOW_CALL_STACK is enabled.
+
+Signed-off-by: RISC-V BPF Developer <riscv-bpf-dev@example.com>
+---
+ include/linux/bpf_unwind.h | 118 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 117 insertions(+), 1 deletion(-)
+
+diff --git a/include/linux/bpf_unwind.h b/include/linux/bpf_unwind.h
+index 2c0d1a327533..2c9a2a799250 100644
+--- a/include/linux/bpf_unwind.h
++++ b/include/linux/bpf_unwind.h
+@@ -79,7 +79,7 @@
+ 	"	je 2f\n"							\
+ 	"3:	ud2\n"								\
+ 	"	.pushsection .kcfi_traps, \"ao\", @progbits, .text\n"		\
+-	"	.long 3b - .\n"							\
++	"	.long 5b - .\n"							\
+ 	"	.popsection\n"							\
+ 	"2:\n"
+ #else
+@@ -306,6 +306,122 @@ static __always_inline void bpf_unwind_leave(u64 kind)
+ #endif
+ }
+ 
++#elif defined(CONFIG_RISCV) && defined(CONFIG_64BIT) && \
++	defined(CONFIG_CC_HAS_ASM_GOTO_OUTPUT) && defined(CONFIG_FRAME_POINTER)
++
++#include <linux/scs.h>
++#include <asm/asm-extable.h>
++
++#define BPF_HAS_CB_PADS 1
++
++#ifdef CONFIG_CFI
++/*
++ * The kCFI check as clang emits it on RISC-V: the expected type id is in t1
++ * (rs1 of beq, decoded by decode_cfi_insn()) and the target is in t0. The
++ * hash of the callee is the word before its first insn, and the ebreak trap
++ * is recorded in .kcfi_traps. Keep beq/ebreak uncompressed so decode_cfi_insn()
++ * finds the 4-byte beq at regs->epc - 4.
++ */
++#define BPF_CB_PAD_TYPE(name, type)						\
++	extern type name;							\
++	__ADDRESSABLE(name)
++
++#define BPF_KCFI_CHECK(type)							\
++	"	.option push\n"							\
++	"	.option norvc\n"						\
++	"	lw t2, -4(t0)\n"						\
++	"	lui t1, %%hi(__kcfi_typeid_" #type ")\n"			\
++	"	addiw t1, t1, %%lo(__kcfi_typeid_" #type ")\n"			\
++	"	beq t1, t2, 2f\n"						\
++	"5:	ebreak\n"							\
++	"	.pushsection .kcfi_traps, \"ao\", @progbits, .text\n"		\
++	"	.long 5b - .\n"							\
++	"	.popsection\n"							\
++	"2:\n"									\
++	"	.option pop\n"
++#else
++#define BPF_CB_PAD_TYPE(name, type)
++#define BPF_KCFI_CHECK(type)
++#endif
++
++/* The offsets of the two entry points in the uncompressed stub: 2 insns (8 bytes) apart */
++#define BPF_CB_PAD_OFF		0
++#define BPF_CB_CANCEL_OFF	8
++
++/*
++ * See arm64 above. r0 is returned in a0, which is moved to %[ret] right after
++ * the call and at both stub entry points. The stub in .subsection 1 disables
++ * RVC compression so that BPF_CB_PAD_OFF (0) and BPF_CB_CANCEL_OFF (8) stay
++ * fixed regardless of CONFIG_RISCV_ISA_C.
++ */
++#define __bpf_call_cb(type, fn, a1, a2, a3, a4, a5, r0, kind, unwound)		\
++do {										\
++	__label__ __prog, __cancel;						\
++	u64 __f = (u64)(long)(fn), __1 = (u64)(long)(a1), __2 = (u64)(long)(a2),\
++	    __3 = (u64)(long)(a3), __4 = (u64)(long)(a4), __5 = (u64)(long)(a5);\
++	register u64 __fn asm("t0") = __f;					\
++	register u64 __a0 asm("a0") = __1;					\
++	register u64 __a1 asm("a1") = __2;					\
++	register u64 __a2 asm("a2") = __3;					\
++	register u64 __a3 asm("a3") = __4;					\
++	register u64 __a4 asm("a4") = __5;					\
++	register u64 __c0 asm("a0");						\
++	register u64 __c1 asm("a1");						\
++	register u64 __c2 asm("a2");						\
++	register u64 __c3 asm("a3");						\
++	register u64 __c4 asm("a4");						\
++	register u64 __ct0 asm("t0");						\
++										\
++	asm_goto_output(BPF_KCFI_CHECK(type)					\
++		 "	jalr t0\n"						\
++		 "1:	mv %[ret], a0\n"					\
++		 "	.subsection 1\n"					\
++		 "	.option push\n"						\
++		 "	.option norvc\n"					\
++		 "3:	mv %[ret], a0\n"					\
++		 "	j %l[__prog]\n"					\
++		 "4:	mv %[ret], a0\n"					\
++		 "	j %l[__cancel]\n"					\
++		 "	.option pop\n"						\
++		 "	.previous\n"						\
++		 __ASM_EXTABLE_RAW("1b", "3b", __stringify(EX_TYPE_BPF), "0")	\
++		 : [ret] "=r"(r0), "=r"(__c0), "=r"(__c1), "=r"(__c2),		\
++		   "=r"(__c3), "=r"(__c4), "=r"(__ct0)				\
++		 : "r"(__fn), "r"(__a0), "r"(__a1), "r"(__a2), "r"(__a3),	\
++		   "r"(__a4)							\
++		 : "ra", "t1", "t2", "t3", "t4", "t5", "t6",			\
++		   "a5", "a6", "a7", "memory"					\
++		 : __prog, __cancel);						\
++	break;									\
++__prog:										\
++	(kind) = 0;								\
++	goto unwound;								\
++__cancel:									\
++	(kind) = 1;								\
++	goto unwound;								\
++} while (0)
++
++/*
++ * With CONFIG_FRAME_POINTER, the saved return address of the current frame is
++ * at fp - 8. When CONFIG_SHADOW_CALL_STACK is enabled, the shadow call stack
++ * pointer (gp) points to the next free slot, so the current frame's copy sits
++ * at -8(gp) and is updated in assembly to avoid KASAN checks on the SCS.
++ */
++static __always_inline void bpf_unwind_leave(u64 kind)
++{
++	unsigned long *slot = (unsigned long *)__builtin_frame_address(0) - 1;
++	unsigned long from = *slot;
++	unsigned long to = kind ? bpf_cancel_target(from) : bpf_unwind_target(from);
++
++	WARN_ON_ONCE(to == from);
++	/* the store is the last before the return, see x86-64 above */
++	WRITE_ONCE(*slot, to);
++#ifdef CONFIG_SHADOW_CALL_STACK
++	if (scs_is_enabled())
++		asm volatile("sd %0, -8(gp)" : : "r"(to) : "memory");
++#endif
++}
++
+ #else
+ 
+ #define BPF_HAS_CB_PADS		0
+-- 
+2.53.0
+

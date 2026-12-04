@@ -1,0 +1,416 @@
+From 99d3f34654c618ffc0967b9aa03fff7024329b1d Mon Sep 17 00:00:00 2001
+From: RISC-V BPF Developer <riscv-bpf-dev@example.com>
+Date: Thu, 3 Dec 2026 12:16:29 +0000
+Subject: [PATCH 1/8] riscv, bpf: Support bpf_arena_fault() and fault unwinding
+
+Pass the verifier environment through struct rv_jit_context so the RV64
+BPF JIT can query bpf_insn_fault_unwinds() and populate
+prog->aux->fault_pad when compiling arena accesses.
+
+Update the RV64 BPF exception table entry encoding to carry arena fault
+metadata (access/write/unwinds flags, base register, and signed 16-bit
+offset) in ex->fixup, matching the arm64 layout, while storing the byte
+distance from the faulting instruction to the end of the JITed BPF
+instruction in ex->data. This handles both 16-bit RVC and 32-bit RV64I
+faulting sequences as well as trailing fence/zext instructions on atomic
+arena operations, ensuring the computed instruction end address matches
+any trailing unwind_goto extable key.
+
+Also align prog->aux->extable to __alignof__(struct exception_table_entry)
+in bpf_int_jit_compile() and implement bpf_fault_unwind_target() using
+UNWIND_EXKEY.
+
+Signed-off-by: RISC-V BPF Developer <riscv-bpf-dev@example.com>
+---
+ arch/riscv/net/bpf_jit.h        |   3 +-
+ arch/riscv/net/bpf_jit_comp64.c | 139 ++++++++++++++++++++------------
+ arch/riscv/net/bpf_jit_core.c   |  16 +++-
+ 3 files changed, 102 insertions(+), 56 deletions(-)
+
+diff --git a/arch/riscv/net/bpf_jit.h b/arch/riscv/net/bpf_jit.h
+index 37d8947dc06b..5a253d9c5e5d 100644
+--- a/arch/riscv/net/bpf_jit.h
++++ b/arch/riscv/net/bpf_jit.h
+@@ -74,6 +74,7 @@ static inline bool is_creg(u8 reg)
+ }
+ 
+ struct rv_jit_context {
++	const struct bpf_verifier_env *env;
+ 	struct bpf_prog *prog;
+ 	u16 *insns;		/* RV insns */
+ 	u16 *ro_insns;
+@@ -81,7 +82,6 @@ struct rv_jit_context {
+ 	int *offset;		/* BPF to RV */
+ 	int nexentries;
+ 	int ex_insn_off;
+-	int ex_jmp_off;
+ 	unsigned long flags;
+ 	int stack_size;
+ 	int tcc_offset;
+@@ -1307,7 +1307,6 @@ static inline void emit_cmpxchg(u8 rd, u8 rs, u8 r0, bool is64, struct rv_jit_co
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit(is64 ? rvzacas_amocas_d(r0, rs, rd, 1, 1) :
+ 		     rvzacas_amocas_w(r0, rs, rd, 1, 1), ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		if (!is64)
+ 			emit_zextw(r0, r0, ctx);
+ 		return;
+diff --git a/arch/riscv/net/bpf_jit_comp64.c b/arch/riscv/net/bpf_jit_comp64.c
+index 7d15617aee1b..6474c329d8df 100644
+--- a/arch/riscv/net/bpf_jit_comp64.c
++++ b/arch/riscv/net/bpf_jit_comp64.c
+@@ -7,6 +7,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/bpf.h>
++#include <linux/extable.h>
+ #include <linux/filter.h>
+ #include <linux/memory.h>
+ #include <linux/smp.h>
+@@ -526,7 +527,6 @@ static void emit_ldx(u8 rd, s16 off, u8 rs, u8 size, bool sign_ext,
+ 	if (is_12b_int(off)) {
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit_ldx_insn(rd, off, rs, size, sign_ext, ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		return;
+ 	}
+ 
+@@ -534,7 +534,6 @@ static void emit_ldx(u8 rd, s16 off, u8 rs, u8 size, bool sign_ext,
+ 	emit_add(RV_REG_T1, RV_REG_T1, rs, ctx);
+ 	ctx->ex_insn_off = ctx->ninsns;
+ 	emit_ldx_insn(rd, 0, RV_REG_T1, size, sign_ext, ctx);
+-	ctx->ex_jmp_off = ctx->ninsns;
+ }
+ 
+ static void emit_stack_arg_ldx(u8 rd, s16 off, struct rv_jit_context *ctx)
+@@ -555,7 +554,6 @@ static void emit_st(u8 rd, s16 off, s32 imm, u8 size, struct rv_jit_context *ctx
+ 	if (is_12b_int(off)) {
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit_stx_insn(rd, off, RV_REG_T1, size, ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		return;
+ 	}
+ 
+@@ -563,7 +561,6 @@ static void emit_st(u8 rd, s16 off, s32 imm, u8 size, struct rv_jit_context *ctx
+ 	emit_add(RV_REG_T2, RV_REG_T2, rd, ctx);
+ 	ctx->ex_insn_off = ctx->ninsns;
+ 	emit_stx_insn(RV_REG_T2, 0, RV_REG_T1, size, ctx);
+-	ctx->ex_jmp_off = ctx->ninsns;
+ }
+ 
+ static void emit_stack_arg_st(s16 off, s32 imm, struct rv_jit_context *ctx)
+@@ -584,7 +581,6 @@ static void emit_stx(u8 rd, s16 off, u8 rs, u8 size, struct rv_jit_context *ctx)
+ 	if (is_12b_int(off)) {
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit_stx_insn(rd, off, rs, size, ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		return;
+ 	}
+ 
+@@ -592,7 +588,6 @@ static void emit_stx(u8 rd, s16 off, u8 rs, u8 size, struct rv_jit_context *ctx)
+ 	emit_add(RV_REG_T1, RV_REG_T1, rd, ctx);
+ 	ctx->ex_insn_off = ctx->ninsns;
+ 	emit_stx_insn(RV_REG_T1, 0, rs, size, ctx);
+-	ctx->ex_jmp_off = ctx->ninsns;
+ }
+ 
+ static void emit_stack_arg_stx(s16 off, u8 rs, struct rv_jit_context *ctx)
+@@ -683,32 +678,27 @@ static int emit_atomic_rmw(u8 rd, u8 rs, const struct bpf_insn *insn,
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit(is64 ? rv_amoadd_d(RV_REG_ZERO, rs, rd, 0, 0) :
+ 		     rv_amoadd_w(RV_REG_ZERO, rs, rd, 0, 0), ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		break;
+ 	case BPF_AND:
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit(is64 ? rv_amoand_d(RV_REG_ZERO, rs, rd, 0, 0) :
+ 		     rv_amoand_w(RV_REG_ZERO, rs, rd, 0, 0), ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		break;
+ 	case BPF_OR:
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit(is64 ? rv_amoor_d(RV_REG_ZERO, rs, rd, 0, 0) :
+ 		     rv_amoor_w(RV_REG_ZERO, rs, rd, 0, 0), ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		break;
+ 	case BPF_XOR:
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit(is64 ? rv_amoxor_d(RV_REG_ZERO, rs, rd, 0, 0) :
+ 		     rv_amoxor_w(RV_REG_ZERO, rs, rd, 0, 0), ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		break;
+ 	/* src_reg = atomic_fetch_<op>(dst_reg + off16, src_reg) */
+ 	case BPF_ADD | BPF_FETCH:
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit(is64 ? rv_amoadd_d(rs, rs, rd, 1, 1) :
+ 		     rv_amoadd_w(rs, rs, rd, 1, 1), ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		if (!is64)
+ 			emit_zextw(rs, rs, ctx);
+ 		break;
+@@ -716,7 +706,6 @@ static int emit_atomic_rmw(u8 rd, u8 rs, const struct bpf_insn *insn,
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit(is64 ? rv_amoand_d(rs, rs, rd, 1, 1) :
+ 		     rv_amoand_w(rs, rs, rd, 1, 1), ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		if (!is64)
+ 			emit_zextw(rs, rs, ctx);
+ 		break;
+@@ -724,7 +713,6 @@ static int emit_atomic_rmw(u8 rd, u8 rs, const struct bpf_insn *insn,
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit(is64 ? rv_amoor_d(rs, rs, rd, 1, 1) :
+ 		     rv_amoor_w(rs, rs, rd, 1, 1), ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		if (!is64)
+ 			emit_zextw(rs, rs, ctx);
+ 		break;
+@@ -732,7 +720,6 @@ static int emit_atomic_rmw(u8 rd, u8 rs, const struct bpf_insn *insn,
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit(is64 ? rv_amoxor_d(rs, rs, rd, 1, 1) :
+ 		     rv_amoxor_w(rs, rs, rd, 1, 1), ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		if (!is64)
+ 			emit_zextw(rs, rs, ctx);
+ 		break;
+@@ -741,7 +728,6 @@ static int emit_atomic_rmw(u8 rd, u8 rs, const struct bpf_insn *insn,
+ 		ctx->ex_insn_off = ctx->ninsns;
+ 		emit(is64 ? rv_amoswap_d(rs, rs, rd, 1, 1) :
+ 		     rv_amoswap_w(rs, rs, rd, 1, 1), ctx);
+-		ctx->ex_jmp_off = ctx->ninsns;
+ 		if (!is64)
+ 			emit_zextw(rs, rs, ctx);
+ 		break;
+@@ -790,34 +776,82 @@ static int sign_extend(u8 rd, u8 rs, u8 sz, bool sign, struct rv_jit_context *ct
+ 	return 0;
+ }
+ 
+-#define BPF_FIXUP_OFFSET_MASK   GENMASK(26, 0)
+-#define BPF_FIXUP_REG_MASK      GENMASK(31, 27)
+-#define REG_DONT_CLEAR_MARKER	0	/* RV_REG_ZERO unused in pt_regmap */
++/*
++ * Metadata encoding for exception handling in JITed code.
++ *
++ * Bit layout of `fixup` (32-bit):
++ *
++ * +-----------+--------+---------+-------------+-----------+-----------+----------+
++ * |   31-27   | 26-24  |    23   |      22     |     21    |   20-16   |   15-0   |
++ * | FIXUP_REG | Unused | UNWINDS | ARENA_WRITE | ARENA_ACC | ARENA_REG |  OFFSET  |
++ * +-----------+--------+---------+-------------+-----------+-----------+----------+
++ *
++ * `data` (16-bit) holds the byte distance from the faulting instruction to the
++ * end of the JITed BPF instruction so the handler can skip variable-length
++ * (RVC/RV64I) faulting sequences and locate any trailing unwind_goto key.
++ */
++#define BPF_FIXUP_OFFSET_MASK		GENMASK(15, 0)
++#define BPF_FIXUP_ARENA_REG_MASK	GENMASK(20, 16)
++#define BPF_ARENA_ACCESS		BIT(21)
++#define BPF_ARENA_WRITE			BIT(22)
++#define BPF_ARENA_UNWINDS		BIT(23)
++#define BPF_FIXUP_REG_MASK		GENMASK(31, 27)
++#define REG_DONT_CLEAR_MARKER		0	/* RV_REG_ZERO unused in pt_regmap */
++
++#define UNWIND_EXKEY	1
+ 
+ bool ex_handler_bpf(const struct exception_table_entry *ex,
+ 		    struct pt_regs *regs)
+ {
+-	off_t offset = FIELD_GET(BPF_FIXUP_OFFSET_MASK, ex->fixup);
+-	int regs_offset = FIELD_GET(BPF_FIXUP_REG_MASK, ex->fixup);
++	int dst_reg = FIELD_GET(BPF_FIXUP_REG_MASK, ex->fixup);
++	s16 off = FIELD_GET(BPF_FIXUP_OFFSET_MASK, ex->fixup);
++	int arena_reg = FIELD_GET(BPF_FIXUP_ARENA_REG_MASK, ex->fixup);
++	bool is_arena = !!(ex->fixup & BPF_ARENA_ACCESS);
++	bool is_write = !!(ex->fixup & BPF_ARENA_WRITE);
++	unsigned long end = regs->epc + ex->data, pad = end;
++	unsigned long addr;
+ 
+-	if (regs_offset != REG_DONT_CLEAR_MARKER)
+-		*(unsigned long *)((void *)regs + pt_regmap[regs_offset]) = 0;
+-	regs->epc = (unsigned long)&ex->fixup - offset;
++	if (is_arena) {
++		addr = *(unsigned long *)((void *)regs + pt_regmap[arena_reg]) + off;
++		pad = bpf_arena_fault(is_write, addr, regs->epc, end,
++				      ex->fixup & BPF_ARENA_UNWINDS);
++	}
++
++	/*
++	 * Without a landing pad, skip the faulting instruction. A landing pad
++	 * gets the registers as they were before the access.
++	 */
++	if (pad == end && dst_reg != REG_DONT_CLEAR_MARKER)
++		*(unsigned long *)((void *)regs + pt_regmap[dst_reg]) = 0;
++	regs->epc = pad;
+ 
+ 	return true;
+ }
+ 
+-/* For accesses to BTF pointers, add an entry to the exception table */
++/*
++ * Return where a program continues after a fault in an access to arena whose
++ * code ends at @end: at the target of the unwind_goto after the access, or at
++ * @end when none follows it. A missing entry is not a bug here.
++ */
++u64 bpf_fault_unwind_target(u64 end)
++{
++	const struct exception_table_entry *e = search_bpf_extables(end - UNWIND_EXKEY);
++
++	return e ? end + e->fixup : end;
++}
++
++/* For accesses to BTF and arena pointers, add an entry to the exception table */
+ static int add_exception_handler(const struct bpf_insn *insn, int dst_reg,
+ 				 struct rv_jit_context *ctx)
+ {
+ 	struct exception_table_entry *ex;
++	bool is_arena, is_write;
+ 	unsigned long pc;
+ 	off_t ins_offset;
+-	off_t fixup_offset;
++	int end_off;
+ 
+ 	if (!ctx->insns || !ctx->ro_insns || !ctx->prog->aux->extable ||
+-	    ctx->ex_insn_off <= 0 || ctx->ex_jmp_off <= 0)
++	    ctx->ex_insn_off <= 0)
+ 		return 0;
+ 
+ 	if (BPF_MODE(insn->code) != BPF_PROBE_MEM &&
+@@ -831,36 +865,18 @@ static int add_exception_handler(const struct bpf_insn *insn, int dst_reg,
+ 	if (WARN_ON_ONCE(ctx->nexentries >= ctx->prog->aux->num_exentries))
+ 		return -EINVAL;
+ 
+-	if (WARN_ON_ONCE(ctx->ex_insn_off > ctx->ninsns || ctx->ex_jmp_off > ctx->ninsns))
++	if (WARN_ON_ONCE(ctx->ex_insn_off >= ctx->ninsns))
+ 		return -EINVAL;
+ 
+ 	ex = &ctx->prog->aux->extable[ctx->nexentries];
+ 	pc = (unsigned long)&ctx->ro_insns[ctx->ex_insn_off];
+ 
+-	/*
+-	 * This is the relative offset of the instruction that may fault from
+-	 * the exception table itself. This will be written to the exception
+-	 * table and if this instruction faults, the destination register will
+-	 * be set to '0' and the execution will jump to the next instruction.
+-	 */
+ 	ins_offset = pc - (long)&ex->insn;
+ 	if (WARN_ON_ONCE(ins_offset >= 0 || ins_offset < INT_MIN))
+ 		return -ERANGE;
+ 
+-	/*
+-	 * Since the extable follows the program, the fixup offset is always
+-	 * negative and limited to BPF_JIT_REGION_SIZE. Store a positive value
+-	 * to keep things simple, and put the destination register in the upper
+-	 * bits. We don't need to worry about buildtime or runtime sort
+-	 * modifying the upper bits because the table is already sorted, and
+-	 * isn't part of the main exception table.
+-	 *
+-	 * The fixup_offset is set to the next instruction from the instruction
+-	 * that may fault. The execution will jump to this after handling the
+-	 * fault.
+-	 */
+-	fixup_offset = (long)&ex->fixup - (long)&ctx->ro_insns[ctx->ex_jmp_off];
+-	if (!FIELD_FIT(BPF_FIXUP_OFFSET_MASK, fixup_offset))
++	end_off = ninsns_rvoff(ctx->ninsns - ctx->ex_insn_off);
++	if (WARN_ON_ONCE(end_off <= 0 || end_off > SHRT_MAX))
+ 		return -ERANGE;
+ 
+ 	/*
+@@ -871,13 +887,36 @@ static int add_exception_handler(const struct bpf_insn *insn, int dst_reg,
+ 	ex = (void *)ctx->insns + ((void *)ex - (void *)ctx->ro_insns);
+ 
+ 	ex->insn = ins_offset;
++	ex->fixup = FIELD_PREP(BPF_FIXUP_REG_MASK, dst_reg);
++
++	is_arena = BPF_MODE(insn->code) == BPF_PROBE_MEM32 ||
++		   BPF_MODE(insn->code) == BPF_PROBE_MEM32SX ||
++		   BPF_MODE(insn->code) == BPF_PROBE_ATOMIC;
++	if (is_arena) {
++		int arena_reg;
++
++		is_write = BPF_CLASS(insn->code) != BPF_LDX &&
++			   !bpf_atomic_is_load_acq(insn);
++		ex->fixup |= BPF_ARENA_ACCESS;
++		if (is_write)
++			ex->fixup |= BPF_ARENA_WRITE;
++		if (bpf_insn_fault_unwinds(ctx->env, ctx->prog,
++					   insn - ctx->prog->insnsi))
++			ex->fixup |= BPF_ARENA_UNWINDS;
++
++		if (BPF_CLASS(insn->code) == BPF_LDX || bpf_atomic_is_load_acq(insn))
++			arena_reg = regmap[insn->src_reg];
++		else
++			arena_reg = regmap[insn->dst_reg];
++
++		ex->fixup |= FIELD_PREP(BPF_FIXUP_OFFSET_MASK, (u16)insn->off) |
++			     FIELD_PREP(BPF_FIXUP_ARENA_REG_MASK, arena_reg);
++	}
+ 
+-	ex->fixup = FIELD_PREP(BPF_FIXUP_OFFSET_MASK, fixup_offset) |
+-		FIELD_PREP(BPF_FIXUP_REG_MASK, dst_reg);
+ 	ex->type = EX_TYPE_BPF;
++	ex->data = end_off;
+ 
+ 	ctx->ex_insn_off = 0;
+-	ctx->ex_jmp_off = 0;
+ 	ctx->nexentries++;
+ 	return 0;
+ }
+diff --git a/arch/riscv/net/bpf_jit_core.c b/arch/riscv/net/bpf_jit_core.c
+index 2188788dc25a..3fae94ee47aa 100644
+--- a/arch/riscv/net/bpf_jit_core.c
++++ b/arch/riscv/net/bpf_jit_core.c
+@@ -109,7 +109,8 @@ static void free_priv_stack(struct bpf_prog *prog)
+ 
+ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_prog *prog)
+ {
+-	unsigned int prog_size = 0, extable_size = 0;
++	unsigned int prog_size = 0, extable_size = 0, extable_offset = 0;
++	unsigned int extable_align = __alignof__(struct exception_table_entry);
+ 	bool extra_pass = false;
+ 	int pass = 0, prev_ninsns = 0, i;
+ 	struct rv_jit_data *jit_data;
+@@ -129,6 +130,7 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
+ 	}
+ 
+ 	ctx = &jit_data->ctx;
++	ctx->env = env;
+ 
+ 	if (ctx->offset) {
+ 		extra_pass = true;
+@@ -183,9 +185,10 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
+ 
+ 			extable_size = prog->aux->num_exentries *
+ 				sizeof(struct exception_table_entry);
++			extable_offset = round_up(prog_size + PLT_TARGET_NBYTES, extable_align);
+ 
+ 			jit_data->ro_header =
+-				bpf_jit_binary_pack_alloc(prog_size + PLT_TARGET_NBYTES + extable_size,
++				bpf_jit_binary_pack_alloc(extable_offset + extable_size,
+ 							  &jit_data->ro_image, sizeof(u64),
+ 							  &jit_data->header, &jit_data->image,
+ 							  bpf_fill_ill_insns,
+@@ -215,8 +218,10 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
+ 		goto out_free_hdr;
+ 	}
+ 
+-	if (extable_size)
+-		prog->aux->extable = (void *)ctx->ro_insns + prog_size + PLT_TARGET_NBYTES;
++	if (extable_size) {
++		extable_offset = round_up(prog_size + PLT_TARGET_NBYTES, extable_align);
++		prog->aux->extable = (void *)ctx->ro_insns + extable_offset;
++	}
+ 
+ skip_init_ctx:
+ 	pass++;
+@@ -241,6 +246,9 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_verifier_env *env, struct bpf_pr
+ 	}
+ 
+ 	prog->bpf_func = (void *)ctx->ro_insns + cfi_get_offset();
++	if (bpf_prog_fault_pad(env, prog))
++		prog->aux->fault_pad =
++			(unsigned long)&ctx->ro_insns[ctx->offset[bpf_prog_fault_pad(env, prog)]];
+ 	prog->jited = 1;
+ 	prog->jited_len = prog_size - cfi_get_offset();
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,82 @@
+From 70d8339f741a8a12975b39bfd1afc20a99e8fb77 Mon Sep 17 00:00:00 2001
+From: RISC-V BPF Developer <riscv-bpf-dev@example.com>
+Date: Thu, 3 Dec 2026 12:21:53 +0000
+Subject: [PATCH 4/8] selftests/bpf: Enable exceptions and update unwind
+ expectations for riscv64
+
+Now that the RV64 BPF JIT supports extable-based unwinding, fault
+unwinding, and cancellation:
+
+- Remove `exceptions` from tools/testing/selftests/bpf/DENYLIST.riscv64.
+- Expect `-ECANCELED` (-125) on arena faults in jit_insns_arena.c
+  (`LAST_LOAD_FAULTS`) and verifier_ldsx.c (`ARENA_FAULT_RETVAL`),
+  matching x86_64 and arm64.
+- Move `__arch_riscv64` from `patch_list_insert_in_front_no_pads` to
+  `patch_list_insert_in_front` in verifier_patch_list.c since RV64 now
+  emits unwind/cancel landing pads.
+
+Signed-off-by: RISC-V BPF Developer <riscv-bpf-dev@example.com>
+---
+ tools/testing/selftests/bpf/DENYLIST.riscv64            | 1 -
+ tools/testing/selftests/bpf/progs/jit_insns_arena.c     | 2 +-
+ tools/testing/selftests/bpf/progs/verifier_ldsx.c       | 2 +-
+ tools/testing/selftests/bpf/progs/verifier_patch_list.c | 2 +-
+ 4 files changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/tools/testing/selftests/bpf/DENYLIST.riscv64 b/tools/testing/selftests/bpf/DENYLIST.riscv64
+index 75a9690fb2f2..73f46c422eb5 100644
+--- a/tools/testing/selftests/bpf/DENYLIST.riscv64
++++ b/tools/testing/selftests/bpf/DENYLIST.riscv64
+@@ -1,3 +1,2 @@
+ # riscv64 deny list for BPF CI and local vmtest
+-exceptions					# JIT does not support exceptions
+ probe_user					# kprobe hit in trap
+diff --git a/tools/testing/selftests/bpf/progs/jit_insns_arena.c b/tools/testing/selftests/bpf/progs/jit_insns_arena.c
+index b3dbe53eb2f0..2e472f4d2204 100644
+--- a/tools/testing/selftests/bpf/progs/jit_insns_arena.c
++++ b/tools/testing/selftests/bpf/progs/jit_insns_arena.c
+@@ -155,7 +155,7 @@ int cast_to_user(void *ctx)
+  * unwound prog of its type, -ECANCELED. Elsewhere the load is skipped and
+  * reads 0.
+  */
+-#if defined(__TARGET_ARCH_x86) || defined(__TARGET_ARCH_arm64)
++#if defined(__TARGET_ARCH_x86) || defined(__TARGET_ARCH_arm64) || defined(__TARGET_ARCH_riscv)
+ #define LAST_LOAD_FAULTS	-125
+ #else
+ #define LAST_LOAD_FAULTS	0
+diff --git a/tools/testing/selftests/bpf/progs/verifier_ldsx.c b/tools/testing/selftests/bpf/progs/verifier_ldsx.c
+index acf4f0471e4c..0a2d33f52757 100644
+--- a/tools/testing/selftests/bpf/progs/verifier_ldsx.c
++++ b/tools/testing/selftests/bpf/progs/verifier_ldsx.c
+@@ -329,7 +329,7 @@ __naked void arena_ldsx_disasm(void *ctx)
+  * The store faults. Where the JIT can unwind that ends the prog, with the value of an unwound prog
+  * of its type, -ECANCELED. Elsewhere the store is skipped, and the load that follows reads 0.
+  */
+-#if defined(__TARGET_ARCH_x86) || defined(__TARGET_ARCH_arm64)
++#if defined(__TARGET_ARCH_x86) || defined(__TARGET_ARCH_arm64) || defined(__TARGET_ARCH_riscv)
+ #define ARENA_FAULT_RETVAL	-125
+ #else
+ #define ARENA_FAULT_RETVAL	0
+diff --git a/tools/testing/selftests/bpf/progs/verifier_patch_list.c b/tools/testing/selftests/bpf/progs/verifier_patch_list.c
+index da5542bcb6e7..e0ce2920a710 100644
+--- a/tools/testing/selftests/bpf/progs/verifier_patch_list.c
++++ b/tools/testing/selftests/bpf/progs/verifier_patch_list.c
+@@ -414,6 +414,7 @@ SEC("raw_tp")
+ __description("patch list: call of and jump to an insn with insns inserted in front")
+ __arch_x86_64
+ __arch_arm64
++__arch_riscv64
+ __success
+ __xlated("27: call pc+10")
+ __xlated("28: cancel_goto pc-15")
+@@ -444,7 +445,6 @@ __naked void patch_list_insert_in_front(void)
+ SEC("raw_tp")
+ __description("patch list: call of and jump to an insn with insns inserted in front, no pads")
+ __arch_s390x
+-__arch_riscv64
+ __arch_loongarch
+ __success
+ __xlated("23: call pc+7")
+-- 
+2.53.0
+
