@@ -90,7 +90,7 @@ jobs:
       - name: Pack vmtest bundle
         run: |
           set -euo pipefail
-          tar -Scf -             logs/bpf/arch/riscv/boot/Image             logs/.bpf_selftests/root.img             logs/DENYLIST.merged             | zstd -T0 -3 -o vmtest-bundle.tar.zst
+          tar -Scf -             logs/bpf/arch/riscv/boot/Image             logs/.bpf_selftests/root.img             logs/DENYLIST.merged             | zstd -T0 -1 -o vmtest-bundle.tar.zst
           ls -lh vmtest-bundle.tar.zst
 
       - name: Upload vmtest bundle

@@ -38,6 +38,8 @@ if (( BUILD_RC == 0 )); then
     # Ensure host runner can pack artifacts created by root inside Docker.
     chmod -R a+rX "${OUTPUT_DIR}" "${WORKSPACE}/bpf/arch/riscv/boot/Image" "${WORKSPACE}/DENYLIST.merged" 2>/dev/null || true
 fi
+# Save ccache runs with if: always(), so keep /ccache readable regardless of BUILD_RC.
+chmod -R a+rX "${CCACHE_DIR:-/ccache}" 2>/dev/null || true
 
 echo "vmtest.sh exit code: ${BUILD_RC}"
 

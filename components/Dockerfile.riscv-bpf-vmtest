@@ -108,7 +108,7 @@ RUN mkdir -p /usr/local/ccache-bin && \
         'sloppiness = file_macro,locale,time_macros,include_file_mtime,include_file_ctime' \
         'hash_dir = false' \
         'compiler_check = content' \
-        'max_size = 5G' > /etc/ccache.conf
+        'max_size = 2G' > /etc/ccache.conf
 
 ENV PATH="/usr/local/ccache-bin:${PATH}"
 ENV CCACHE_DIR="/ccache"

@@ -223,7 +223,7 @@ update_selftests()
 	rm -rf "${install_dir}"
 	${make_command} \
 		TEST_GEN_PROGS="${selftests_output}/test_progs ${selftests_output}/test_verifier" \
-		TEST_GEN_PROGS_EXTENDED="${selftests_output}/veristat" \
+		TEST_GEN_PROGS_EXTENDED="${selftests_output}/veristat ${selftests_output}/xdp_synproxy" \
 		TEST_INST_SUBDIRS="" \
 		SKIP_DOCS=1 \
 		PERMISSIVE=1 \
