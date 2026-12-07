@@ -216,15 +216,27 @@ update_selftests()
 {
 	local kernel_checkout="$1"
 	local selftests_dir="${kernel_checkout}/tools/testing/selftests/bpf"
+	local selftests_output="${O:-${KBUILD_OUTPUT:-${selftests_dir}}}"
+	local install_dir="${OUTPUT_DIR}/bpf-install"
 
 	cd "${selftests_dir}"
-	${make_command} test_progs test_verifier
+	rm -rf "${install_dir}"
+	${make_command} \
+		TEST_GEN_PROGS="${selftests_output}/test_progs ${selftests_output}/test_verifier" \
+		TEST_GEN_PROGS_EXTENDED="${selftests_output}/veristat" \
+		TEST_INST_SUBDIRS="" \
+		SKIP_DOCS=1 \
+		PERMISSIVE=1 \
+		INSTALL_PATH="${install_dir}" \
+		install
 
-	# Mount the image and copy the selftests to the image.
+	# Mount the image and copy only the installed selftests to the image.
 	mount_image
 	sudo rm -rf "${mount_dir}/root/bpf"
-	sudo cp -r "${selftests_dir}" "${mount_dir}/root"
+	sudo mkdir -p "${mount_dir}/root/bpf"
+	sudo cp -a "${install_dir}/." "${mount_dir}/root/bpf/"
 	unmount_image
+	rm -rf "${install_dir}"
 }
 
 update_init_script()
