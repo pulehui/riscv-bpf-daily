@@ -97,7 +97,16 @@ def cmd_plan(args: argparse.Namespace) -> int:
             bucket_est[idx] = new_est
             heapq.heappush(heap, (new_est, cur_cnt + 1, idx))
 
-        mode = f"LPT ({len(timings)} historical timings, default={default_est:.2f}s)"
+        # Order shards heaviest-first (LJF) so GitHub Actions max-parallel queue
+        # dispatches the slowest chunks immediately while fast runners drain the tail.
+        ordered = sorted(
+            zip(bucket_est, buckets),
+            key=lambda pair: (-pair[0], -len(pair[1])),
+        )
+        bucket_est = [pair[0] for pair in ordered]
+        buckets = [pair[1] for pair in ordered]
+
+        mode = f"LPT+LJF ({len(timings)} historical timings, default={default_est:.2f}s)"
     else:
         # Cold start without historical timings: deterministic round-robin.
         for num, _ in tests:
@@ -111,6 +120,12 @@ def cmd_plan(args: argparse.Namespace) -> int:
         old.unlink()
 
     print(f"Planned {len(tests)} top-level tests into {num_shards} shards via {mode}:")
+    if timings:
+        top_slow = [item for item in weighted if item[0] > 0.0][:10]
+        if top_slow:
+            print("Top 10 slowest tests:")
+            for est, num, name in top_slow:
+                print(f"  #{num:<4d} {name}: {est:.1f}s")
     for idx in range(num_shards):
         nums = sorted(buckets[idx])
         shard_id = idx + 1
