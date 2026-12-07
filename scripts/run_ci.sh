@@ -65,6 +65,7 @@ case "${STEP}" in
         run_container_cmd "run_test_progs.sh" "test_progs.stdout"
         cp logs/test_progs.log ./ 2>/dev/null || true
         cp logs/test_progs_errors.txt ./ 2>/dev/null || true
+        cp logs/test_progs_timings.json ./ 2>/dev/null || true
         rc=$(grep -E '^vmtest\.sh exit code: ' test_progs.stdout | tail -1 | awk '{print $NF}')
         if [[ -z "${rc}" || "${rc}" != "0" ]]; then
             exit 1

@@ -18,7 +18,7 @@ permissions:
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/riscv-bpf-vmtest
-  TEST_PROGS_SHARD_SIZE: 100
+  TEST_PROGS_SHARDS: 10
 
 jobs:
   build:
@@ -57,6 +57,14 @@ jobs:
           restore-keys: |
             ccache-riscv64-
 
+      - name: Restore test timings
+        uses: actions/cache/restore@v5
+        with:
+          path: timing-cache
+          key: timings-riscv64-${{ github.run_id }}
+          restore-keys: |
+            timings-riscv64-
+
       - name: Setup Tree
         id: setup
         run: bash ./scripts/run_ci.sh setup
@@ -65,32 +73,16 @@ jobs:
         id: build
         run: bash ./scripts/run_ci.sh build
 
-      - name: Compute test_progs shards
+      - name: Plan balanced test_progs shards
         id: plan
         run: |
           set -euo pipefail
-          TESTS_H="logs/bpf/tools/testing/selftests/bpf/prog_tests/tests.h"
-          if [[ ! -f "${TESTS_H}" ]]; then
-            echo "::error::Generated tests.h not found at ${TESTS_H}"
-            exit 1
-          fi
-          TEST_TOTAL=$(grep -c '^DEFINE_TEST(' "${TESTS_H}")
-          if (( TEST_TOTAL <= 0 )); then
-            echo "::error::No DEFINE_TEST entries found in ${TESTS_H}"
-            exit 1
-          fi
-          SHARD_SIZE="${TEST_PROGS_SHARD_SIZE:-100}"
-          SHARD_TOTAL=$(( (TEST_TOTAL + SHARD_SIZE - 1) / SHARD_SIZE ))
-          SHARDS_JSON=$(seq 1 "${SHARD_TOTAL}" | paste -sd, - | awk '{printf "[%s]", $0}')
-          echo "Detected ${TEST_TOTAL} top-level test_progs tests -> ${SHARD_TOTAL} round-robin shards (~${SHARD_SIZE}/shard)"
-          echo "test_total=${TEST_TOTAL}" >> "$GITHUB_OUTPUT"
-          echo "shard_total=${SHARD_TOTAL}" >> "$GITHUB_OUTPUT"
-          echo "shards_json=${SHARDS_JSON}" >> "$GITHUB_OUTPUT"
+          python3 ./scripts/shard_progs.py plan             --tests-h logs/bpf/tools/testing/selftests/bpf/prog_tests/tests.h             --denylist logs/DENYLIST.merged             --timings timing-cache/timings.json             --shards "${TEST_PROGS_SHARDS}"             --out-dir logs/shards
 
       - name: Pack vmtest bundle
         run: |
           set -euo pipefail
-          tar -Scf -             logs/bpf/arch/riscv/boot/Image             logs/.bpf_selftests/root.img             logs/DENYLIST.merged             | zstd -T0 -1 -o vmtest-bundle.tar.zst
+          tar -Scf -             logs/bpf/arch/riscv/boot/Image             logs/.bpf_selftests/root.img             logs/DENYLIST.merged             logs/shards             | zstd -T0 -1 -o vmtest-bundle.tar.zst
           ls -lh vmtest-bundle.tar.zst
 
       - name: Upload vmtest bundle
@@ -168,6 +160,15 @@ jobs:
           TEST_TOTAL: ${{ needs.build.outputs.test_total }}
         run: bash ./scripts/run_ci.sh test_progs
 
+      - name: Upload Shard Timings
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: timings-shard-${{ matrix.shard }}
+          path: test_progs_timings.json
+          if-no-files-found: ignore
+          retention-days: 1
+
       - name: Archive Shard Logs
         if: failure()
         uses: actions/upload-artifact@v7
@@ -228,6 +229,43 @@ jobs:
             test_verifier_errors.txt
           if-no-files-found: warn
           retention-days: 30
+
+  update-timings:
+    name: Update Test Timings
+    needs: [build, test-progs]
+    if: always() && github.event_name != 'pull_request' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Restore test timings
+        uses: actions/cache/restore@v5
+        with:
+          path: timing-cache
+          key: timings-riscv64-${{ github.run_id }}
+          restore-keys: |
+            timings-riscv64-
+
+      - name: Download Shard Timings
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: timings-shard-*
+          path: timings-in
+          merge-multiple: false
+
+      - name: Merge Test Timings
+        run: |
+          set -euo pipefail
+          python3 ./scripts/shard_progs.py merge             --base timing-cache/timings.json             --inputs 'timings-in/**/test_progs_timings.json'             --out timing-cache/timings.json
+
+      - name: Save test timings
+        uses: actions/cache/save@v5
+        with:
+          path: timing-cache
+          key: timings-riscv64-${{ github.run_id }}
 
   report:
     name: Report Failure
