@@ -14,20 +14,17 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE="/workspace"
+OUTPUT_DIR="${WORKSPACE}/.bpf_selftests"
 LOGFILE="${WORKSPACE}/test_verifier.log"
 ERRORLOGS="${WORKSPACE}/test_verifier_errors.txt"
 
 cd "${WORKSPACE}/bpf"
 
-if command -v ccache > /dev/null 2>&1; then
-    ccache -z > /dev/null 2>&1 || true
-fi
-
 echo "::group::vmtest test_verifier"
 set +e
 KERNEL_CHECKOUT="${WORKSPACE}/bpf" PLATFORM=riscv64 CROSS_COMPILE=riscv64-linux-gnu- \
     "${SCRIPT_DIR}/vmtest.sh" \
-        -l "${ROOTFS}" -- \
+        -n -d "${OUTPUT_DIR}" -l "${ROOTFS}" -- \
         ./test_verifier \
     2>&1 | tee "${LOGFILE}"
 TEST_RC="${PIPESTATUS[0]}"
@@ -50,11 +47,5 @@ echo "===== test_verifier error logs ====="
 cat "${ERRORLOGS}"
 echo "===== end test_verifier error logs ====="
 echo "vmtest.sh exit code: ${TEST_RC}"
-
-if command -v ccache > /dev/null 2>&1; then
-    echo "::group::ccache stats"
-    ccache -s || true
-    echo "::endgroup::"
-fi
 
 exit "${TEST_RC}"

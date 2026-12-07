@@ -39,7 +39,7 @@ riscv64)
 	QEMU_BINARY=qemu-system-riscv64
 	QEMU_CONSOLE="ttyS0,115200"
 	HOST_FLAGS=(-M virt -cpu host -enable-kvm -smp 8)
-	CROSS_FLAGS=(-M virt -cpu max,sscofpmf=false -smp 8)
+	CROSS_FLAGS=(-M virt -cpu max,sscofpmf=false -smp 4)
 	BZIMAGE="arch/riscv/boot/Image"
 	ARCH="riscv"
 	;;
@@ -74,7 +74,7 @@ EXIT_STATUS_FILE="${LOG_FILE_BASE}.exit_status"
 usage()
 {
 	cat <<EOF
-Usage: $0 [-i] [-s] [-d <output_dir>] -- [<command>]
+Usage: $0 [-i] [-s] [-b|-n] [-d <output_dir>] -- [<command>]
 
 <command> is the command you would normally run when you are in
 tools/testing/selftests/bpf. e.g:
@@ -107,6 +107,12 @@ Options:
 	-s)		Instead of powering off the VM, start an interactive
 			shell. If <command> is specified, the shell runs after
 			the command finishes executing
+	-b)		Build only: compile the kernel and selftests, prepare
+			the VM image, then exit without running the VM.
+			Any <command> is ignored.
+	-n)		No build: skip compilation and image preparation;
+			reuse the output directory from a previous -b run.
+			Fails if the kernel or rootfs image is missing.
 
 Environment variables:
 
@@ -273,7 +279,7 @@ create_vm_image()
 	touch "${rootfs_img}"
 	chattr +C "${rootfs_img}" >/dev/null 2>&1 || true
 
-	truncate -s 2G "${rootfs_img}"
+	truncate -s 5G "${rootfs_img}"
 	mkfs.ext4 -q "${rootfs_img}"
 
 	mount_image
@@ -405,9 +411,17 @@ main()
 	local update_image="no"
 	local exit_command="poweroff -f"
 	local debug_shell="no"
+	local build_only="no"
+	local skip_build="no"
 
-	while getopts ':hsl:id:j:' opt; do
+	while getopts ':hbnsl:id:j:' opt; do
 		case ${opt} in
+		b)
+			build_only="yes"
+			;;
+		n)
+			skip_build="yes"
+			;;
 		l)
 			LOCAL_ROOTFS_IMAGE="$OPTARG"
 			;;
@@ -443,6 +457,16 @@ main()
 	done
 	shift $((OPTIND -1))
 
+	if [[ "${build_only}" == "yes" && "${skip_build}" == "yes" ]]; then
+		echo "Options -b and -n are mutually exclusive"
+		exit 1
+	fi
+
+	if [[ "${skip_build}" == "yes" && "${update_image}" == "yes" ]]; then
+		echo "Option -i cannot be combined with -n (image update requires a build)"
+		exit 1
+	fi
+
 	trap 'catch "$?"' EXIT
 
 	if [[ "${PLATFORM}" != "$(uname -m)" ]] && [[ -z "${CROSS_COMPILE}" ]]; then
@@ -456,7 +480,7 @@ main()
 		exit 1
 	fi
 
-	if [[ $# -eq 0  && "${debug_shell}" == "no" ]]; then
+	if [[ $# -eq 0 && "${debug_shell}" == "no" && "${build_only}" == "no" ]]; then
 		echo "No command specified, will run ${DEFAULT_COMMAND} in the vm"
 	elif [[ $# -gt 0 ]]; then
 		# Quote each argument so the command survives into the guest: the
@@ -498,20 +522,40 @@ main()
 
 	mkdir -p "${OUTPUT_DIR}"
 	mkdir -p "${mount_dir}"
-	update_kconfig "${kernel_checkout}" "${kconfig_file}"
 
-	recompile_kernel "${kernel_checkout}" "${make_command}"
+	if [[ "${skip_build}" == "yes" ]]; then
+		if [[ ! -f "${kernel_bzimage}" ]]; then
+			echo "Kernel image not found at ${kernel_bzimage}"
+			echo "Run the build step (-b) first."
+			exit 1
+		fi
+		if [[ ! -f "${rootfs_img}" ]]; then
+			echo "rootfs image not found in ${rootfs_img}"
+			echo "Run the build step (-b) first."
+			exit 1
+		fi
+	else
+		update_kconfig "${kernel_checkout}" "${kconfig_file}"
 
-	if [[ "${update_image}" == "no" && ! -f "${rootfs_img}" ]]; then
-		echo "rootfs image not found in ${rootfs_img}"
-		update_image="yes"
+		recompile_kernel "${kernel_checkout}" "${make_command}"
+
+		if [[ "${update_image}" == "no" && ! -f "${rootfs_img}" ]]; then
+			echo "rootfs image not found in ${rootfs_img}"
+			update_image="yes"
+		fi
+
+		if [[ "${update_image}" == "yes" ]]; then
+			create_vm_image
+		fi
+
+		update_selftests "${kernel_checkout}" "${make_command}"
+
+		if [[ "${build_only}" == "yes" ]]; then
+			echo "Build complete, skipping VM run (-b)"
+			exit 0
+		fi
 	fi
 
-	if [[ "${update_image}" == "yes" ]]; then
-		create_vm_image
-	fi
-
-	update_selftests "${kernel_checkout}" "${make_command}"
 	update_init_script "${command}" "${exit_command}"
 	run_vm "${kernel_bzimage}"
 	if [[ "${command}" != "" ]]; then

@@ -53,6 +53,10 @@ jobs:
         id: setup
         run: bash ./scripts/run_ci.sh setup
 
+      - name: Build kernel and selftests
+        id: build
+        run: bash ./scripts/run_ci.sh build
+
       - name: Run test_progs
         id: test_progs
         run: bash ./scripts/run_ci.sh test_progs

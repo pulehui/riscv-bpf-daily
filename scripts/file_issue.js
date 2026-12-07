@@ -40,12 +40,16 @@ module.exports = async ({ github, context, core }) => {
     }
   } else {
     // For 'other': copy log content verbatim without truncation
-    for (const file of ['setup.stdout', 'bpf_vmtest.stdout']) {
+    for (const file of ['build.stdout', 'setup.stdout', 'bpf_vmtest.stdout']) {
       try {
         if (fs.existsSync(file)) {
           const content = fs.readFileSync(file, 'utf8').trim();
           if (content) {
-            errorLogs = content;
+            // Build/setup errors sit at the tail of a potentially multi-MB
+            // log; keep the end rather than the early compile noise.
+            errorLogs = content.length > 59000
+              ? '[... earlier logs truncated ...]\n' + content.slice(-59000)
+              : content;
             break;
           }
         }

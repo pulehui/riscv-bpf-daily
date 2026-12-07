@@ -3,7 +3,9 @@
 
 # Local bind-mounted source trees / test output
 /workspace/
-/bpf_vmtest.log
+/logs/
+/ccache-dir/
+/*.log
 
 # Editor / OS junk
 *~

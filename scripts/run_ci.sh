@@ -36,6 +36,14 @@ case "${STEP}" in
             exit 1
         fi
         ;;
+    build)
+        run_container_cmd "build_bpf.sh" "build.stdout"
+        cp logs/build.log ./ 2>/dev/null || true
+        rc=$(grep -E '^vmtest\.sh exit code: ' build.stdout | tail -1 | awk '{print $NF}')
+        if [[ -z "${rc}" || "${rc}" != "0" ]]; then
+            exit 1
+        fi
+        ;;
     test_verifier)
         run_container_cmd "run_test_verifier.sh" "test_verifier.stdout"
         cp logs/test_verifier.log ./ 2>/dev/null || true
