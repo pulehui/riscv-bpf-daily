@@ -3,4 +3,4 @@ stacktrace_build_id				# kprobe hit in trap
 timer_async_cancel				# Flaky in qemu tcg
 tc_edt						# Flaky in qemu tcg
 arena_htab					# timed may_goto hit due to slow in tcg
-memcg_proactive_reclaim				# debuging
+stream_success					# need arch_bpf_stack_walk
