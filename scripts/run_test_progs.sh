@@ -22,6 +22,11 @@ DENYLIST_FILE="${WORKSPACE}/DENYLIST.merged"
 DENYLIST=""
 [[ -f "${DENYLIST_FILE}" ]] && DENYLIST="$(cat "${DENYLIST_FILE}")"
 
+EXTRA_ARGS=()
+if [[ -n "${TEST_PROGS_ARGS:-}" ]]; then
+    read -r -a EXTRA_ARGS <<< "${TEST_PROGS_ARGS}"
+fi
+
 cd "${WORKSPACE}/bpf"
 
 echo "::group::vmtest test_progs"
@@ -29,7 +34,7 @@ set +e
 KERNEL_CHECKOUT="${WORKSPACE}/bpf" PLATFORM=riscv64 CROSS_COMPILE=riscv64-linux-gnu- \
     "${SCRIPT_DIR}/vmtest.sh" \
         -n -d "${OUTPUT_DIR}" -l "${ROOTFS}" -- \
-        ./test_progs -w 0 ${DENYLIST:+-d "${DENYLIST}"} \
+        ./test_progs -w 0 ${DENYLIST:+-d "${DENYLIST}"} "${EXTRA_ARGS[@]}" \
     2>&1 | tee "${LOGFILE}"
 TEST_RC="${PIPESTATUS[0]}"
 echo "::endgroup::"

@@ -110,7 +110,7 @@ if (( ${#DENYLIST_FILES[@]} > 0 )); then
     DENYLIST="$(cat "${DENYLIST_FILES[@]}" \
         | cut -d'#' -f1 \
         | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
-        | grep -v '^$' \
+        | awk 'NF' \
         | sort -u \
         | tr '\n' ',' \
         | sed -e 's/^,//' -e 's/,$//')"

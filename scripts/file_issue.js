@@ -3,10 +3,10 @@ const fs = require('fs');
 
 module.exports = async ({ github, context, core }) => {
   const isPR = context.eventName === 'pull_request';
-  const bpfBaseCommit = process.env.BPF_BASE_COMMIT || process.env.BPF_COMMIT || '';
+  const bpfBaseCommit = (process.env.BPF_BASE_COMMIT || process.env.BPF_COMMIT || '').trim();
   const repoCommit = context.sha;
-  const kernelCommit = bpfBaseCommit || repoCommit;
-  const commit12 = kernelCommit.slice(0, 12);
+  const kernelCommitDisplay = bpfBaseCommit || `unknown (repo commit: ${repoCommit})`;
+  const commit12 = (bpfBaseCommit || repoCommit).slice(0, 12);
 
   // Determine failed testcase: only test_progs and test_verifier are specific, others become 'other'
   let testcase = '';
@@ -41,7 +41,7 @@ module.exports = async ({ github, context, core }) => {
   } else {
     // For 'other': use the first non-empty log; the size guard below
     // keeps the tail.
-    for (const file of ['build.stdout', 'setup.stdout', 'bpf_vmtest.stdout']) {
+    for (const file of ['build.stdout', 'setup.stdout']) {
       try {
         if (fs.existsSync(file)) {
           const content = fs.readFileSync(file, 'utf8').trim();
@@ -61,17 +61,22 @@ module.exports = async ({ github, context, core }) => {
     errorLogs = '[... earlier logs truncated ...]\n' + errorLogs.slice(-59000);
   }
 
+  // Choose a Markdown fence longer than any backtick run inside errorLogs.
+  const backtickRuns = errorLogs.match(/`+/g) || [];
+  const maxBackticks = backtickRuns.reduce((max, run) => Math.max(max, run.length), 0);
+  const fence = '`'.repeat(Math.max(3, maxBackticks + 1));
+
   const body = [
     `## riscv64 bpf vmtest failed`,
     ``,
     `- **Testcase:** ${testcase}`,
-    `- **Kernel commit:** ${kernelCommit}`,
+    `- **Kernel commit:** ${kernelCommitDisplay}`,
     `- **Run:** ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
     ``,
     `### Error logs`,
-    '```',
+    fence,
     errorLogs,
-    '```',
+    fence,
   ].join('\n');
 
   if (isPR) {
@@ -83,13 +88,33 @@ module.exports = async ({ github, context, core }) => {
     });
     core.info(`Commented failure details on PR #${prNumber}`);
   } else {
-    const title = `Daily failed at commit ${commit12}`;
-    const { data: issue } = await github.rest.issues.create({
+    const title = bpfBaseCommit
+      ? `Daily failed at commit ${commit12}`
+      : `Daily failed at repo commit ${commit12}`;
+
+    const { data: openIssues } = await github.rest.issues.listForRepo({
       ...context.repo,
-      title,
-      body,
-      labels: [testcase],
+      state: 'open',
+      labels: testcase,
+      per_page: 100,
     });
-    core.info(`Created issue #${issue.number} with label [${testcase}]: ${title}`);
+    const existing = openIssues.find((i) => !i.pull_request && i.title === title);
+
+    if (existing) {
+      await github.rest.issues.createComment({
+        ...context.repo,
+        issue_number: existing.number,
+        body,
+      });
+      core.info(`Commented on existing issue #${existing.number}: ${title}`);
+    } else {
+      const { data: issue } = await github.rest.issues.create({
+        ...context.repo,
+        title,
+        body,
+        labels: [testcase],
+      });
+      core.info(`Created issue #${issue.number} with label [${testcase}]: ${title}`);
+    }
   }
 };

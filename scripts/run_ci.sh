@@ -27,14 +27,14 @@ run_container_cmd() {
 case "${STEP}" in
     setup)
         run_container_cmd "setup_bpf.sh" "setup.stdout"
+        bpf_base_commit=$(grep -E '^bpf base commit: ' setup.stdout | tail -1 | awk '{print $NF}' || true)
+        if [[ -n "${GITHUB_OUTPUT:-}" && -n "${bpf_base_commit}" ]]; then
+            echo "bpf_base_commit=${bpf_base_commit}" >> "$GITHUB_OUTPUT"
+            echo "bpf_commit=${bpf_base_commit}" >> "$GITHUB_OUTPUT"
+        fi
         if [[ "${CONTAINER_RC}" != "0" ]]; then
             echo "::error::setup_bpf.sh failed with exit code ${CONTAINER_RC}"
             exit 1
-        fi
-        bpf_base_commit=$(grep -E '^bpf base commit: ' setup.stdout | tail -1 | awk '{print $NF}')
-        if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
-            echo "bpf_base_commit=${bpf_base_commit}" >> "$GITHUB_OUTPUT"
-            echo "bpf_commit=${bpf_base_commit}" >> "$GITHUB_OUTPUT"
         fi
         if [[ -z "${bpf_base_commit}" ]]; then
             echo "::error::Failed to parse bpf base commit in setup"
