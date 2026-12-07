@@ -110,6 +110,12 @@ Options:
 
 Environment variables:
 
+	KERNEL_CHECKOUT
+			Path to the kernel source tree. By default it is
+			derived from the script location (four levels up);
+			set this when the script lives outside the kernel
+			tree.
+
 	KERNEL_CMDLINE_EXTRA
 			Extra arguments to append to the guest kernel command
 			line, for tests that need a boot-time setting. e.g:
@@ -387,7 +393,11 @@ catch()
 main()
 {
 	local script_dir="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-	local kernel_checkout=$(realpath "${script_dir}"/../../../../)
+	# The script may live outside the kernel tree (e.g. vendored into a CI
+	# repo); KERNEL_CHECKOUT overrides the location-derived default.
+	# Normalize to an absolute path: recompile_kernel cds into it, so a
+	# relative value would break later path resolution.
+	local kernel_checkout="$(realpath -m "${KERNEL_CHECKOUT:-${script_dir}/../../../../}")"
 	# By default the script searches for the kernel in the checkout directory but
 	# it also obeys environment variables O= and KBUILD_OUTPUT=
 	local kernel_bzimage="${kernel_checkout}/${BZIMAGE}"
@@ -437,6 +447,12 @@ main()
 
 	if [[ "${PLATFORM}" != "$(uname -m)" ]] && [[ -z "${CROSS_COMPILE}" ]]; then
 		echo "Cross-platform testing needs to specify CROSS_COMPILE"
+		exit 1
+	fi
+
+	if [[ ! -d "${kernel_checkout}/tools/testing/selftests/bpf" ]]; then
+		echo "Kernel checkout not found at ${kernel_checkout}"
+		echo "Set KERNEL_CHECKOUT to the kernel source tree."
 		exit 1
 	fi
 

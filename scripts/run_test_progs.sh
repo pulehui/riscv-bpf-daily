@@ -12,6 +12,7 @@ if [[ ! -f "${ROOTFS}" ]]; then
     exit 1
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE="/workspace"
 LOGFILE="${WORKSPACE}/test_progs.log"
 ERRORLOGS="${WORKSPACE}/test_progs_errors.txt"
@@ -28,8 +29,8 @@ fi
 
 echo "::group::vmtest test_progs"
 set +e
-PLATFORM=riscv64 CROSS_COMPILE=riscv64-linux-gnu- \
-    tools/testing/selftests/bpf/vmtest.sh \
+KERNEL_CHECKOUT="${WORKSPACE}/bpf" PLATFORM=riscv64 CROSS_COMPILE=riscv64-linux-gnu- \
+    "${SCRIPT_DIR}/vmtest.sh" \
         -l "${ROOTFS}" -- \
         ./test_progs -w 0 ${DENYLIST:+-d "${DENYLIST}"} \
     2>&1 | tee "${LOGFILE}"
