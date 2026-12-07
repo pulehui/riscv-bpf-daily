@@ -34,6 +34,11 @@ KERNEL_CHECKOUT="${WORKSPACE}/bpf" PLATFORM=riscv64 CROSS_COMPILE=riscv64-linux-
 BUILD_RC="${PIPESTATUS[0]}"
 echo "::endgroup::"
 
+if (( BUILD_RC == 0 )); then
+    # Ensure host runner can pack artifacts created by root inside Docker.
+    chmod -R a+rX "${OUTPUT_DIR}" "${WORKSPACE}/bpf/arch/riscv/boot/Image" "${WORKSPACE}/DENYLIST.merged" 2>/dev/null || true
+fi
+
 echo "vmtest.sh exit code: ${BUILD_RC}"
 
 if command -v ccache > /dev/null 2>&1; then

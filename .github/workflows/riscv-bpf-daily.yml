@@ -18,12 +18,19 @@ permissions:
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/riscv-bpf-vmtest
+  TEST_PROGS_SHARD_SIZE: 100
 
 jobs:
-  vmtest-riscv64:
+  build:
     if: github.event_name != 'pull_request' || github.actor == github.repository_owner
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 90
+    outputs:
+      bpf_base_commit: ${{ steps.setup.outputs.bpf_base_commit }}
+      runner_image: ${{ steps.sync_image.outputs.image_tag }}
+      shards_json: ${{ steps.plan.outputs.shards_json }}
+      shard_total: ${{ steps.plan.outputs.shard_total }}
+      test_total: ${{ steps.plan.outputs.test_total }}
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -39,6 +46,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Sync Runner Image
+        id: sync_image
         run: bash ./scripts/sync_image.sh
 
       - name: Restore ccache
@@ -57,39 +65,54 @@ jobs:
         id: build
         run: bash ./scripts/run_ci.sh build
 
-      - name: Run test_progs
-        id: test_progs
-        run: bash ./scripts/run_ci.sh test_progs
+      - name: Compute test_progs shards
+        id: plan
+        run: |
+          set -euo pipefail
+          TESTS_H="logs/bpf/tools/testing/selftests/bpf/prog_tests/tests.h"
+          if [[ ! -f "${TESTS_H}" ]]; then
+            echo "::error::Generated tests.h not found at ${TESTS_H}"
+            exit 1
+          fi
+          TEST_TOTAL=$(grep -c '^DEFINE_TEST(' "${TESTS_H}")
+          if (( TEST_TOTAL <= 0 )); then
+            echo "::error::No DEFINE_TEST entries found in ${TESTS_H}"
+            exit 1
+          fi
+          SHARD_SIZE="${TEST_PROGS_SHARD_SIZE:-100}"
+          SHARD_TOTAL=$(( (TEST_TOTAL + SHARD_SIZE - 1) / SHARD_SIZE ))
+          SHARDS_JSON=$(seq 1 "${SHARD_TOTAL}" | paste -sd, - | awk '{printf "[%s]", $0}')
+          echo "Detected ${TEST_TOTAL} top-level test_progs tests -> ${SHARD_TOTAL} round-robin shards (~${SHARD_SIZE}/shard)"
+          echo "test_total=${TEST_TOTAL}" >> "$GITHUB_OUTPUT"
+          echo "shard_total=${SHARD_TOTAL}" >> "$GITHUB_OUTPUT"
+          echo "shards_json=${SHARDS_JSON}" >> "$GITHUB_OUTPUT"
 
-      - name: Run test_verifier
-        id: test_verifier
-        run: bash ./scripts/run_ci.sh test_verifier
+      - name: Pack vmtest bundle
+        run: |
+          set -euo pipefail
+          tar -Scf -             logs/bpf/arch/riscv/boot/Image             logs/.bpf_selftests/root.img             logs/DENYLIST.merged             | zstd -T0 -3 -o vmtest-bundle.tar.zst
+          ls -lh vmtest-bundle.tar.zst
 
-      - name: Archive Logs
+      - name: Upload vmtest bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: vmtest-bundle
+          path: vmtest-bundle.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+      - name: Archive Build Logs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: bpf_vmtest-log
+          name: logs-build
           path: |
             *.log
             *.stdout
-            *_errors.txt
           if-no-files-found: warn
           retention-days: 30
 
-      - name: Report Failure
-        if: failure()
-        uses: actions/github-script@v9
-        env:
-          BPF_BASE_COMMIT: ${{ steps.setup.outputs.bpf_base_commit }}
-          TEST_PROGS_STATUS: ${{ steps.test_progs.outcome }}
-          TEST_VERIFIER_STATUS: ${{ steps.test_verifier.outcome }}
-        with:
-          script: |
-            const reportFailure = require('./scripts/file_issue.js');
-            await reportFailure({ github, context, core });
-
-      # Save even when tests fail: actions/cache's built-in post-save only
+      # Save even when build fails: actions/cache's built-in post-save only
       # runs on job success, which froze the cache during failure streaks.
       # Skip PR events: their caches are branch-scoped (unreadable from
       # main) and would eat the 10GB repo quota.
@@ -99,3 +122,139 @@ jobs:
         with:
           path: ccache-dir
           key: ccache-riscv64-${{ github.run_id }}
+
+  test-progs:
+    name: test_progs (${{ matrix.shard }}/${{ needs.build.outputs.shard_total }})
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build.outputs.shards_json) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull Runner Image
+        run: |
+          set -euo pipefail
+          docker pull "${{ needs.build.outputs.runner_image }}"
+          docker tag "${{ needs.build.outputs.runner_image }}" "${IMAGE}:latest"
+
+      - name: Download vmtest bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: vmtest-bundle
+
+      - name: Extract vmtest bundle
+        run: |
+          set -euo pipefail
+          zstd -dc vmtest-bundle.tar.zst | tar -xSf -
+          mkdir -p logs/bpf/tools/testing/selftests/bpf
+          rm -f vmtest-bundle.tar.zst
+
+      - name: Run test_progs shard
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ needs.build.outputs.shard_total }}
+          TEST_TOTAL: ${{ needs.build.outputs.test_total }}
+        run: bash ./scripts/run_ci.sh test_progs
+
+      - name: Archive Shard Logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-test-progs-shard-${{ matrix.shard }}
+          path: |
+            test_progs.log
+            test_progs.stdout
+            test_progs_errors.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+  test-verifier:
+    name: test_verifier
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Login to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull Runner Image
+        run: |
+          set -euo pipefail
+          docker pull "${{ needs.build.outputs.runner_image }}"
+          docker tag "${{ needs.build.outputs.runner_image }}" "${IMAGE}:latest"
+
+      - name: Download vmtest bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: vmtest-bundle
+
+      - name: Extract vmtest bundle
+        run: |
+          set -euo pipefail
+          zstd -dc vmtest-bundle.tar.zst | tar -xSf -
+          mkdir -p logs/bpf/tools/testing/selftests/bpf
+          rm -f vmtest-bundle.tar.zst
+
+      - name: Run test_verifier
+        run: bash ./scripts/run_ci.sh test_verifier
+
+      - name: Archive Verifier Logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: logs-test-verifier
+          path: |
+            test_verifier.log
+            test_verifier.stdout
+            test_verifier_errors.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+  report:
+    name: Report Failure
+    needs: [build, test-progs, test-verifier]
+    if: always() && (needs.build.result == 'failure' || needs.test-progs.result == 'failure' || needs.test-verifier.result == 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Download Failure Logs
+        uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: logs-*
+          path: failure-logs
+          merge-multiple: false
+
+      - name: Report Failure
+        uses: actions/github-script@v9
+        env:
+          BPF_BASE_COMMIT: ${{ needs.build.outputs.bpf_base_commit }}
+          BUILD_STATUS: ${{ needs.build.result }}
+          TEST_PROGS_STATUS: ${{ needs.test-progs.result }}
+          TEST_VERIFIER_STATUS: ${{ needs.test-verifier.result }}
+          FAILURE_LOGS_DIR: failure-logs
+        with:
+          script: |
+            const reportFailure = require('./scripts/file_issue.js');
+            await reportFailure({ github, context, core });

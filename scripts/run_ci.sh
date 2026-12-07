@@ -19,6 +19,9 @@ run_container_cmd() {
         -v "${PWD}/logs:/workspace" \
         -e CCACHE_DIR=/ccache \
         -e TEST_PROGS_ARGS="${TEST_PROGS_ARGS:-}" \
+        -e SHARD_INDEX="${SHARD_INDEX:-}" \
+        -e SHARD_TOTAL="${SHARD_TOTAL:-}" \
+        -e TEST_TOTAL="${TEST_TOTAL:-}" \
         "${IMAGE}:latest" \
         bash "/repo/scripts/${script}" \
         2>&1 | tee "${stdout_log}" || CONTAINER_RC=$?

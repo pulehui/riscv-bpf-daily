@@ -32,3 +32,7 @@ else
     docker tag "${TARGET_TAG}" "${IMAGE}:latest"
 fi
 echo "::endgroup::"
+
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+    echo "image_tag=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+fi

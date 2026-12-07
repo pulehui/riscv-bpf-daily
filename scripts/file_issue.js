@@ -1,5 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 const fs = require('fs');
+const path = require('path');
+
+function readFirstNonEmpty(paths) {
+  for (const filePath of paths) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const content = fs.readFileSync(filePath, 'utf8').trim();
+        if (content) return content;
+      }
+    } catch (_) {}
+  }
+  return '';
+}
 
 module.exports = async ({ github, context, core }) => {
   const isPR = context.eventName === 'pull_request';
@@ -8,51 +21,84 @@ module.exports = async ({ github, context, core }) => {
   const kernelCommitDisplay = bpfBaseCommit || `unknown (repo commit: ${repoCommit})`;
   const commit12 = (bpfBaseCommit || repoCommit).slice(0, 12);
 
-  // Determine failed testcase: only test_progs and test_verifier are specific, others become 'other'
-  let testcase = '';
-  if (process.env.TEST_PROGS_STATUS === 'failure') {
-    testcase = 'test_progs';
-  } else if (process.env.TEST_VERIFIER_STATUS === 'failure') {
-    testcase = 'test_verifier';
-  } else if (fs.existsSync('test_progs_errors.txt') && fs.readFileSync('test_progs_errors.txt', 'utf8').trim()) {
-    testcase = 'test_progs';
-  } else if (fs.existsSync('test_verifier_errors.txt') && fs.readFileSync('test_verifier_errors.txt', 'utf8').trim()) {
-    testcase = 'test_verifier';
+  const logsDir = process.env.FAILURE_LOGS_DIR || '';
+  const buildFailed = process.env.BUILD_STATUS === 'failure';
+  const progsFailed = process.env.TEST_PROGS_STATUS === 'failure';
+  const verifierFailed = process.env.TEST_VERIFIER_STATUS === 'failure';
+
+  const sections = [];
+  const failedTestcases = [];
+
+  if (logsDir && fs.existsSync(logsDir)) {
+    const entries = fs.readdirSync(logsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+
+    // Collect failed test_progs shards in numeric order.
+    const shardDirs = entries
+      .map((d) => {
+        const m = d.name.match(/^logs-test-progs-shard-(\d+)$/);
+        return m ? { num: Number(m[1]), dir: path.join(logsDir, d.name) } : null;
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.num - b.num);
+
+    if (progsFailed || shardDirs.length > 0) {
+      failedTestcases.push('test_progs');
+      for (const shard of shardDirs) {
+        const content = readFirstNonEmpty([
+          path.join(shard.dir, 'test_progs_errors.txt'),
+          path.join(shard.dir, 'test_progs.stdout'),
+        ]);
+        if (content) {
+          sections.push(`=== test_progs shard ${shard.num} ===\n${content}`);
+        }
+      }
+    }
+
+    const verifierDir = path.join(logsDir, 'logs-test-verifier');
+    if (verifierFailed || fs.existsSync(verifierDir)) {
+      failedTestcases.push('test_verifier');
+      const content = readFirstNonEmpty([
+        path.join(verifierDir, 'test_verifier_errors.txt'),
+        path.join(verifierDir, 'test_verifier.stdout'),
+      ]);
+      if (content) {
+        sections.push(`=== test_verifier ===\n${content}`);
+      }
+    }
+
+    const buildDir = path.join(logsDir, 'logs-build');
+    if (buildFailed || (failedTestcases.length === 0 && fs.existsSync(buildDir))) {
+      if (failedTestcases.length === 0) failedTestcases.push('other');
+      const content = readFirstNonEmpty([
+        path.join(buildDir, 'build.stdout'),
+        path.join(buildDir, 'setup.stdout'),
+      ]);
+      if (content) {
+        sections.push(`=== build / setup ===\n${content}`);
+      }
+    }
   } else {
-    testcase = 'other';
+    // Fallback for single-job mode without FAILURE_LOGS_DIR.
+    if (progsFailed || readFirstNonEmpty(['test_progs_errors.txt'])) {
+      failedTestcases.push('test_progs');
+      const content = readFirstNonEmpty(['test_progs_errors.txt', 'test_progs.stdout']);
+      if (content) sections.push(content);
+    }
+    if (verifierFailed || readFirstNonEmpty(['test_verifier_errors.txt'])) {
+      failedTestcases.push('test_verifier');
+      const content = readFirstNonEmpty(['test_verifier_errors.txt', 'test_verifier.stdout']);
+      if (content) sections.push(content);
+    }
+    if (failedTestcases.length === 0) {
+      failedTestcases.push('other');
+      const content = readFirstNonEmpty(['build.stdout', 'setup.stdout']);
+      if (content) sections.push(content);
+    }
   }
 
-  // Extract error logs
-  let errorLogs = '';
-  if (testcase === 'test_progs') {
-    if (fs.existsSync('test_progs_errors.txt')) {
-      errorLogs = fs.readFileSync('test_progs_errors.txt', 'utf8').trim();
-    }
-    if (!errorLogs && fs.existsSync('test_progs.stdout')) {
-      errorLogs = fs.readFileSync('test_progs.stdout', 'utf8').trim();
-    }
-  } else if (testcase === 'test_verifier') {
-    if (fs.existsSync('test_verifier_errors.txt')) {
-      errorLogs = fs.readFileSync('test_verifier_errors.txt', 'utf8').trim();
-    }
-    if (!errorLogs && fs.existsSync('test_verifier.stdout')) {
-      errorLogs = fs.readFileSync('test_verifier.stdout', 'utf8').trim();
-    }
-  } else {
-    // For 'other': use the first non-empty log; the size guard below
-    // keeps the tail.
-    for (const file of ['build.stdout', 'setup.stdout']) {
-      try {
-        if (fs.existsSync(file)) {
-          const content = fs.readFileSync(file, 'utf8').trim();
-          if (content) {
-            errorLogs = content;
-            break;
-          }
-        }
-      } catch (_) {}
-    }
-  }
+  const labels = failedTestcases.length > 0 ? failedTestcases : ['other'];
+  const testcaseLabel = labels.join(', ');
+  let errorLogs = sections.join('\n\n').trim() || '(No error logs captured)';
 
   // Guard against GitHub issue/comment character limit (65536 chars).
   // Keep the tail: the actual error and the test summary sit at the end,
@@ -69,7 +115,7 @@ module.exports = async ({ github, context, core }) => {
   const body = [
     `## riscv64 bpf vmtest failed`,
     ``,
-    `- **Testcase:** ${testcase}`,
+    `- **Testcase:** ${testcaseLabel}`,
     `- **Kernel commit:** ${kernelCommitDisplay}`,
     `- **Run:** ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
     ``,
@@ -95,7 +141,6 @@ module.exports = async ({ github, context, core }) => {
     const { data: openIssues } = await github.rest.issues.listForRepo({
       ...context.repo,
       state: 'open',
-      labels: testcase,
       per_page: 100,
     });
     const existing = openIssues.find((i) => !i.pull_request && i.title === title);
@@ -112,9 +157,9 @@ module.exports = async ({ github, context, core }) => {
         ...context.repo,
         title,
         body,
-        labels: [testcase],
+        labels,
       });
-      core.info(`Created issue #${issue.number} with label [${testcase}]: ${title}`);
+      core.info(`Created issue #${issue.number} with labels [${labels.join(', ')}]: ${title}`);
     }
   }
 };

@@ -22,6 +22,13 @@ DENYLIST_FILE="${WORKSPACE}/DENYLIST.merged"
 DENYLIST=""
 [[ -f "${DENYLIST_FILE}" ]] && DENYLIST="$(cat "${DENYLIST_FILE}")"
 
+SHARD_ARGS=()
+if [[ -n "${SHARD_INDEX:-}" && -n "${SHARD_TOTAL:-}" && -n "${TEST_TOTAL:-}" ]]; then
+    SHARD_NUMS="$(seq -s, "${SHARD_INDEX}" "${SHARD_TOTAL}" "${TEST_TOTAL}")"
+    SHARD_ARGS=(-n "${SHARD_NUMS}")
+    echo "Running test_progs shard ${SHARD_INDEX}/${SHARD_TOTAL} (round-robin over ${TEST_TOTAL} tests)"
+fi
+
 EXTRA_ARGS=()
 if [[ -n "${TEST_PROGS_ARGS:-}" ]]; then
     read -r -a EXTRA_ARGS <<< "${TEST_PROGS_ARGS}"
@@ -34,7 +41,7 @@ set +e
 KERNEL_CHECKOUT="${WORKSPACE}/bpf" PLATFORM=riscv64 CROSS_COMPILE=riscv64-linux-gnu- \
     "${SCRIPT_DIR}/vmtest.sh" \
         -n -d "${OUTPUT_DIR}" -l "${ROOTFS}" -- \
-        ./test_progs -w 0 ${DENYLIST:+-d "${DENYLIST}"} "${EXTRA_ARGS[@]}" \
+        ./test_progs -w 0 ${DENYLIST:+-d "${DENYLIST}"} "${SHARD_ARGS[@]}" "${EXTRA_ARGS[@]}" \
     2>&1 | tee "${LOGFILE}"
 TEST_RC="${PIPESTATUS[0]}"
 echo "::endgroup::"
