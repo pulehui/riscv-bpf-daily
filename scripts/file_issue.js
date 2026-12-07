@@ -41,40 +41,58 @@ module.exports = async ({ github, context, core }) => {
       .filter(Boolean)
       .sort((a, b) => a.num - b.num);
 
-    if (progsFailed || shardDirs.length > 0) {
+    if (progsFailed || shardDirs.length > 0 ||
+        readFirstNonEmpty([path.join(logsDir, 'test_progs_errors.txt'), path.join(logsDir, 'test_progs.stdout')])) {
       failedTestcases.push('test_progs');
-      for (const shard of shardDirs) {
+      if (shardDirs.length > 0) {
+        for (const shard of shardDirs) {
+          const content = readFirstNonEmpty([
+            path.join(shard.dir, 'test_progs_errors.txt'),
+            path.join(shard.dir, 'test_progs.stdout'),
+          ]);
+          if (content) {
+            sections.push(`=== test_progs shard ${shard.num} ===\n${content}`);
+          }
+        }
+      } else {
+        // actions/download-artifact flattens into logsDir directly when only 1 artifact matches.
         const content = readFirstNonEmpty([
-          path.join(shard.dir, 'test_progs_errors.txt'),
-          path.join(shard.dir, 'test_progs.stdout'),
+          path.join(logsDir, 'test_progs_errors.txt'),
+          path.join(logsDir, 'test_progs.stdout'),
         ]);
         if (content) {
-          sections.push(`=== test_progs shard ${shard.num} ===\n${content}`);
+          sections.push(content);
         }
       }
     }
 
     const verifierDir = path.join(logsDir, 'logs-test-verifier');
-    if (verifierFailed || fs.existsSync(verifierDir)) {
+    if (verifierFailed || fs.existsSync(verifierDir) ||
+        readFirstNonEmpty([path.join(logsDir, 'test_verifier_errors.txt'), path.join(logsDir, 'test_verifier.stdout')])) {
       failedTestcases.push('test_verifier');
       const content = readFirstNonEmpty([
         path.join(verifierDir, 'test_verifier_errors.txt'),
         path.join(verifierDir, 'test_verifier.stdout'),
+        path.join(logsDir, 'test_verifier_errors.txt'),
+        path.join(logsDir, 'test_verifier.stdout'),
       ]);
       if (content) {
-        sections.push(`=== test_verifier ===\n${content}`);
+        sections.push(sections.length > 0 ? `=== test_verifier ===\n${content}` : content);
       }
     }
 
     const buildDir = path.join(logsDir, 'logs-build');
-    if (buildFailed || (failedTestcases.length === 0 && fs.existsSync(buildDir))) {
+    if (buildFailed || (failedTestcases.length === 0 && (fs.existsSync(buildDir) ||
+        readFirstNonEmpty([path.join(logsDir, 'build.stdout'), path.join(logsDir, 'setup.stdout')])))) {
       if (failedTestcases.length === 0) failedTestcases.push('other');
       const content = readFirstNonEmpty([
         path.join(buildDir, 'build.stdout'),
         path.join(buildDir, 'setup.stdout'),
+        path.join(logsDir, 'build.stdout'),
+        path.join(logsDir, 'setup.stdout'),
       ]);
       if (content) {
-        sections.push(`=== build / setup ===\n${content}`);
+        sections.push(sections.length > 0 ? `=== build / setup ===\n${content}` : content);
       }
     }
   } else {
@@ -138,28 +156,12 @@ module.exports = async ({ github, context, core }) => {
       ? `Daily failed at commit ${commit12}`
       : `Daily failed at repo commit ${commit12}`;
 
-    const { data: openIssues } = await github.rest.issues.listForRepo({
+    const { data: issue } = await github.rest.issues.create({
       ...context.repo,
-      state: 'open',
-      per_page: 100,
+      title,
+      body,
+      labels,
     });
-    const existing = openIssues.find((i) => !i.pull_request && i.title === title);
-
-    if (existing) {
-      await github.rest.issues.createComment({
-        ...context.repo,
-        issue_number: existing.number,
-        body,
-      });
-      core.info(`Commented on existing issue #${existing.number}: ${title}`);
-    } else {
-      const { data: issue } = await github.rest.issues.create({
-        ...context.repo,
-        title,
-        body,
-        labels,
-      });
-      core.info(`Created issue #${issue.number} with labels [${labels.join(', ')}]: ${title}`);
-    }
+    core.info(`Created issue #${issue.number} with labels [${labels.join(', ')}]: ${title}`);
   }
 };
