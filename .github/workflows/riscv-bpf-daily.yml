@@ -42,7 +42,7 @@ jobs:
         run: bash ./scripts/sync_image.sh
 
       - name: Restore ccache
-        uses: actions/cache@v5
+        uses: actions/cache/restore@v5
         with:
           path: ccache-dir
           key: ccache-riscv64-${{ github.run_id }}
@@ -88,3 +88,14 @@ jobs:
           script: |
             const reportFailure = require('./scripts/file_issue.js');
             await reportFailure({ github, context, core });
+
+      # Save even when tests fail: actions/cache's built-in post-save only
+      # runs on job success, which froze the cache during failure streaks.
+      # Skip PR events: their caches are branch-scoped (unreadable from
+      # main) and would eat the 10GB repo quota.
+      - name: Save ccache
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/cache/save@v5
+        with:
+          path: ccache-dir
+          key: ccache-riscv64-${{ github.run_id }}
