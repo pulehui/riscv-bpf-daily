@@ -39,17 +39,14 @@ module.exports = async ({ github, context, core }) => {
       errorLogs = fs.readFileSync('test_verifier.stdout', 'utf8').trim();
     }
   } else {
-    // For 'other': copy log content verbatim without truncation
+    // For 'other': use the first non-empty log; the size guard below
+    // keeps the tail.
     for (const file of ['build.stdout', 'setup.stdout', 'bpf_vmtest.stdout']) {
       try {
         if (fs.existsSync(file)) {
           const content = fs.readFileSync(file, 'utf8').trim();
           if (content) {
-            // Build/setup errors sit at the tail of a potentially multi-MB
-            // log; keep the end rather than the early compile noise.
-            errorLogs = content.length > 59000
-              ? '[... earlier logs truncated ...]\n' + content.slice(-59000)
-              : content;
+            errorLogs = content;
             break;
           }
         }
@@ -57,9 +54,11 @@ module.exports = async ({ github, context, core }) => {
     }
   }
 
-  // Guard against GitHub issue/comment character limit (65536 chars)
+  // Guard against GitHub issue/comment character limit (65536 chars).
+  // Keep the tail: the actual error and the test summary sit at the end,
+  // while the head is usually boot/compile noise.
   if (errorLogs.length > 60000) {
-    errorLogs = errorLogs.slice(0, 60000) + '\n... [Logs truncated due to size limit] ...';
+    errorLogs = '[... earlier logs truncated ...]\n' + errorLogs.slice(-59000);
   }
 
   const body = [

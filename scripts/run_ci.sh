@@ -12,6 +12,7 @@ run_container_cmd() {
     local script="$1"
     local stdout_log="$2"
 
+    CONTAINER_RC=0
     docker run --rm --privileged \
         -v "${PWD}:/repo" \
         -v "${PWD}/ccache-dir:/ccache" \
@@ -20,12 +21,16 @@ run_container_cmd() {
         -e TEST_PROGS_ARGS="${TEST_PROGS_ARGS:-}" \
         "${IMAGE}:latest" \
         bash "/repo/scripts/${script}" \
-        2>&1 | tee "${stdout_log}" || true
+        2>&1 | tee "${stdout_log}" || CONTAINER_RC=$?
 }
 
 case "${STEP}" in
     setup)
         run_container_cmd "setup_bpf.sh" "setup.stdout"
+        if [[ "${CONTAINER_RC}" != "0" ]]; then
+            echo "::error::setup_bpf.sh failed with exit code ${CONTAINER_RC}"
+            exit 1
+        fi
         bpf_base_commit=$(grep -E '^bpf base commit: ' setup.stdout | tail -1 | awk '{print $NF}')
         if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
             echo "bpf_base_commit=${bpf_base_commit}" >> "$GITHUB_OUTPUT"
