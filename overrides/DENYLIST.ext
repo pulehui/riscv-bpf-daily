@@ -4,3 +4,4 @@ timer_async_cancel				# Flaky in qemu tcg
 tc_edt						# Flaky in qemu tcg
 arena_htab					# timed may_goto hit due to slow in tcg
 stream_success					# need arch_bpf_stack_walk
+libarena					# need bpf_jit_supports_large_stack
